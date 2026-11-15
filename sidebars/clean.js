@@ -386,7 +386,12 @@ function handleMove(id, index, extra) {
 // --- rows ----------------------------------------------------------------------
 const hasAgent = (w) => !!w && (w.agents ?? []).some((a) => a.status !== "ended");
 
-const isWorking = (w) => !!w && !(w.unread > 0) && (w.agents ?? []).some((a) => a.status === "working");
+// An agent entry can stay "working" after Claude has finished (seen after a turn
+// that started background work). cmux's resolved status lane is reliable, so the
+// dots need both to agree.
+const isWorking = (w) => !!w && !(w.unread > 0) &&
+  (w.status == null || w.status === "working") &&
+  (w.agents ?? []).some((a) => a.status === "working");
 const dotStep = () => Math.floor(data.clock()?.epoch ?? 0) % 3;
 
 // --- tab icons ---------------------------------------------------------------------
