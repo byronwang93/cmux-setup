@@ -265,7 +265,18 @@ function handleMove(id, index, extra) {
     // The next entry that stays put anchors the drop. A header counts too:
     // dropping right above a (possibly collapsed) group means "before its
     // anchor", not "after its hidden members".
-    const nextEntry = entries.slice(index).find((e) => e.kind === "ws" || e.kind === "header");
+    let at = index;
+    // A group can't land inside another group. A drop between another group's
+    // rows snaps to that group's nearer edge: top half -> before it, bottom
+    // half -> after it. (Left alone, cmux pulls the block out somewhere else.)
+    const inside = entries[at];
+    if (inside && inside.kind === "ws" && inside.groupId) {
+      const g2 = inside.groupId;
+      let start = at; while (start > 0 && entries[start - 1].groupId === g2) start -= 1;
+      let end = at; while (end + 1 < entries.length && entries[end + 1].groupId === g2) end += 1;
+      if (at > start) at = (at - start) <= (end + 1 - at) ? start : end + 1;
+    }
+    const nextEntry = entries.slice(at).find((e) => e.kind === "ws" || e.kind === "header");
     const nextId = nextEntry
       ? (nextEntry.kind === "header" ? groupById(nextEntry.groupId)?.anchorId : nextEntry.wsId)
       : null;
