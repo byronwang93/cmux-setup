@@ -22,6 +22,8 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 
 **Every tab is in a group.** New tabs join the group you're in. Anything left loose goes to **Inbox**.
 
+**Order stays put.** Tabs and groups don't jump to the top when a chat gets activity; they only move when you drag them.
+
 **Icons.** Right-click a tab → **Icon** / **Icon Colour**. *Auto* shows the Claude tile while Claude is running, and a terminal otherwise.
 
 <img src="docs/icons.png" width="455" alt="Icon menu">
@@ -33,4 +35,5 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 | File | Installs to |
 |---|---|
 | `sidebars/clean.js` | `~/.config/cmux/sidebars/clean.js` |
+| (setting) | `"reorderOnNotification": false` in `~/.config/cmux/cmux.json` |
 | `ghostty/config` | added as a block at the end of `~/.config/ghostty/config`, keeping your existing settings |

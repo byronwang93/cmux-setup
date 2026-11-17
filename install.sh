@@ -72,6 +72,30 @@ else
   echo "  added font settings to $GCFG (backup: $GCFG.bak-$stamp)"
 fi
 
+echo "Keep tab order (no jumping to the top on activity)"
+# Sets app.reorderOnNotification=false in cmux.json (JSON with comments).
+CJ="$HOME/.config/cmux/cmux.json"
+if [ ! -e "$CJ" ]; then
+  mkdir -p "$(dirname "$CJ")"
+  printf '{\n  "app": {\n    "reorderOnNotification": false\n  }\n}\n' > "$CJ"
+  echo "  created $CJ"
+elif grep -Eq '^[[:space:]]*"reorderOnNotification"[[:space:]]*:[[:space:]]*false' "$CJ"; then
+  echo "  already off in $CJ"
+elif grep -Eq '^[[:space:]]*"(app|reorderOnNotification)"[[:space:]]*:' "$CJ"; then
+  echo "  NOTE: $CJ already has its own \"app\" settings, so it was left alone."
+  echo "        Add  \"reorderOnNotification\": false  inside \"app\", then run: cmux reload-config"
+else
+  cp "$CJ" "$CJ.bak-$stamp"
+  python3 - "$CJ" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+i = s.find("{")
+s = s[:i+1] + '\n  // Keep tabs and groups where you put them.\n  "app": {\n    "reorderOnNotification": false\n  },' + s[i+1:]
+open(p, "w").write(s)
+PY
+  echo "  turned off in $CJ (backup: $CJ.bak-$stamp)"
+fi
+
 if command -v cmux >/dev/null 2>&1; then
   cmux sidebar validate clean && cmux sidebar select clean && cmux reload-config >/dev/null && echo "Activated in cmux."
 else
