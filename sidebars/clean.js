@@ -73,10 +73,29 @@ function visibleWorkspaces() {
   return ws;
 }
 
+// Closing is final: `force` skips cmux's "running process" confirmation.
+// Without it, a tab with Claude (or anything) running refuses to close, but
+// the row was already hidden here, so the tab lived on unseen and came back
+// on the next launch.
 function closeWorkspace(id) {
   closedOverride.add(id);
   setCloseTick(closeTick() + 1);
-  cmux("workspace.close", { workspace_id: id });
+  if (closeArmed() === id) setCloseArmed(null);
+  cmux("workspace.close", { workspace_id: id, force: true });
+}
+
+// A tab whose Claude is mid-turn takes two clicks on its X: the first turns
+// it into a red "Close" pill, the second closes. Clicking anything else
+// disarms it.
+const [closeArmed, setCloseArmed] = signal(null);
+
+function tapClose(w) {
+  if (!w) return;
+  if (isWorking(w) && closeArmed() !== w.id) {
+    setCloseArmed(w.id);
+    return;
+  }
+  closeWorkspace(w.id);
 }
 
 // Multi-select: Cmd-click toggles, Shift-click extends from the last click
@@ -102,6 +121,7 @@ function visibleRowIds() {
 }
 
 function handleRowClick(w, payload) {
+  if (closeArmed() !== null) setCloseArmed(null);
   const id = w.id;
   if (payload && payload.cmd) {
     if (multiSelected.has(id)) multiSelected.delete(id);
@@ -551,13 +571,22 @@ function workspaceRow(w, entry) {
       // (the background hugs content+padding, so padding IS the circle size).
       // The circle only paints while the X ITSELF is hovered (hoverBackground
       // with no resting background tracks the node's own pointer).
-      Image("xmark")
-        .font(9).weight("semibold").color("secondary")
-        .padding(4)
-        .cornerRadius(9)
-        .hoverBackground("#7f7f7f4a")
+      ZStack({}, [
+        Image("xmark")
+          .font(9).weight("semibold").color("secondary")
+          .padding(4)
+          .cornerRadius(9)
+          .hoverBackground("#7f7f7f4a")
+          .opacity(() => (closeArmed() === w()?.id ? 0 : 1)),
+        Text("Close")
+          .font(10).weight("semibold").color("#FFFFFF")
+          .paddingHorizontal(6).paddingVertical(2)
+          .cornerRadius(8)
+          .background("#E5484D")
+          .opacity(() => (closeArmed() === w()?.id ? 1 : 0)),
+      ])
         .showOnHover()
-        .onTap(() => closeWorkspace(w().id)),
+        .onTap(() => tapClose(w())),
     ]),
   ])
     .paddingHorizontal(10)

@@ -30,6 +30,8 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 
 **Working dots.** Three dots appear on a tab while Claude is mid-turn in it.
 
+**Closing tabs.** The X on a tab closes it for good, even with something still running, so it doesn't come back when cmux reopens. If Claude is mid-turn, the first click turns the X into a red **Close** and the second click closes.
+
 ## Files
 
 | File | Installs to |
