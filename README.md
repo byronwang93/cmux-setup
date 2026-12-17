@@ -32,7 +32,7 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 
 **Finished badge.** When Claude finishes in a tab you're not on, the tab shows a **1** until you open it. This works even when cmux holds its own badge back because Claude left something running in the background.
 
-**Closing tabs.** The X on a tab closes it for good, even with something still running, so it doesn't come back when cmux reopens. If Claude is mid-turn, the first click turns the X into a red **Close** and the second click closes.
+**Closing tabs.** The tab you're on always shows an X; other tabs show it on hover. The X closes a tab for good, even with something still running, so it doesn't come back when cmux reopens. If Claude is mid-turn, the first click turns the X into a red **Close** and the second click closes.
 
 ## Files
 

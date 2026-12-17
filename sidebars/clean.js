@@ -566,6 +566,27 @@ function workspaceMenu(w) {
   ];
 }
 
+// Circular close: uniform padding around the glyph + full-round corner
+// (the background hugs content+padding, so padding IS the circle size).
+// The circle only paints while the X ITSELF is hovered. While Claude is
+// mid-turn the first tap arms a red "Close" and the second closes.
+function closeButton(w) {
+  return ZStack({}, [
+    Image("xmark")
+      .font(9).weight("semibold").color("secondary")
+      .padding(4)
+      .cornerRadius(9)
+      .hoverBackground("#7f7f7f4a")
+      .opacity(() => (closeArmed() === w()?.id ? 0 : 1)),
+    Text("Close")
+      .font(10).weight("semibold").color("#FFFFFF")
+      .paddingHorizontal(6).paddingVertical(2)
+      .cornerRadius(8)
+      .background("#E5484D")
+      .opacity(() => (closeArmed() === w()?.id ? 1 : 0)),
+  ]).onTap(() => tapClose(w()));
+}
+
 function workspaceRow(w, entry) {
   // The title owns the FULL row width; badge, pin, and close button FLOAT
   // over its trailing edge (ZStack trailing) instead of reserving layout.
@@ -614,28 +635,14 @@ function workspaceRow(w, entry) {
       // Pin marker shows when pinned and no unread badge claims the slot.
       Image("pin.fill")
         .font(8).color("tertiary")
-        .opacity(() => (w()?.pinned && !(badgeCount(w()) > 0) ? 1 : 0))
+        .opacity(() => (w()?.pinned && !(badgeCount(w()) > 0) && !(isSelected(w()) && !isWorking(w())) ? 1 : 0))
         .hideOnHover(),
-      // Circular close: uniform padding around the glyph + full-round corner
-      // (the background hugs content+padding, so padding IS the circle size).
-      // The circle only paints while the X ITSELF is hovered (hoverBackground
-      // with no resting background tracks the node's own pointer).
-      ZStack({}, [
-        Image("xmark")
-          .font(9).weight("semibold").color("secondary")
-          .padding(4)
-          .cornerRadius(9)
-          .hoverBackground("#7f7f7f4a")
-          .opacity(() => (closeArmed() === w()?.id ? 0 : 1)),
-        Text("Close")
-          .font(10).weight("semibold").color("#FFFFFF")
-          .paddingHorizontal(6).paddingVertical(2)
-          .cornerRadius(8)
-          .background("#E5484D")
-          .opacity(() => (closeArmed() === w()?.id ? 1 : 0)),
-      ])
-        .showOnHover()
-        .onTap(() => tapClose(w())),
+      // Close button, revealed on hover.
+      closeButton(w).showOnHover(),
+      // The tab you're on always shows its X: cmux's hover tracking can stop
+      // working while cmux is the active app, and this doesn't depend on it.
+      // (opacity 0 also turns off clicks, so hidden copies can't be hit.)
+      closeButton(w).opacity(() => (isSelected(w()) && !isWorking(w()) ? 1 : 0)),
     ]),
   ])
     .paddingHorizontal(10)
