@@ -432,9 +432,17 @@ const hasAgent = (w) => !!w && (w.agents ?? []).some((a) => a.status !== "ended"
 // An agent entry can stay "working" after Claude has finished (seen after a turn
 // that started background work). cmux's resolved status lane is reliable, so the
 // dots need both to agree.
+//
+// cmux can also miss a turn's end entirely (its Stop hook gives up silently
+// when cmux doesn't answer within 0.5s), leaving an agent "working" forever.
+// While Claude really works, its hooks report activity every few seconds, so
+// "working" with no activity for STALE_SECONDS counts as finished.
+const STALE_SECONDS = 300;
+const agentWorking = (a) => a.status === "working" &&
+  !(a.lastActivityAt && (data.clock()?.epoch ?? 0) - a.lastActivityAt > STALE_SECONDS);
 const isWorking = (w) => !!w && !(w.unread > 0) &&
   (w.status == null || w.status === "working") &&
-  (w.agents ?? []).some((a) => a.status === "working");
+  (w.agents ?? []).some(agentWorking);
 const dotStep = () => Math.floor(data.clock()?.epoch ?? 0) % 3;
 
 // "Finished" badge the sidebar raises itself. cmux holds its own unread badge
@@ -444,7 +452,7 @@ const dotStep = () => Math.floor(data.clock()?.epoch ?? 0) % 3;
 // So: a tab you're not on that goes from working to not working gets a 1 until
 // you open it, cmux's own badge takes over, or it starts working again.
 const runningNow = (w) => (w.status == null || w.status === "working") &&
-  (w.agents ?? []).some((a) => a.status === "working");
+  (w.agents ?? []).some(agentWorking);
 const wasRunning = new Map();
 const doneUnseen = new Set();
 const [doneTick, setDoneTick] = signal(0);

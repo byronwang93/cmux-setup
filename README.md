@@ -28,7 +28,7 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 
 <img src="docs/icons.png" width="455" alt="Icon menu">
 
-**Working dots.** Three dots appear on a tab while Claude is mid-turn in it.
+**Working dots.** Three dots appear on a tab while Claude is mid-turn in it. If cmux misses the end of a turn, the dots stop after 5 minutes with no activity.
 
 **Finished badge.** When Claude finishes in a tab you're not on, the tab shows a **1** until you open it. This works even when cmux holds its own badge back because Claude left something running in the background.
 
