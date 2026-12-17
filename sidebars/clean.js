@@ -36,6 +36,7 @@ function selectWorkspace(id) {
   if (!id) return;
   selectOverride = id;
   setSelectTick(selectTick() + 1);
+  clearDone(id);
   cmux("workspace.select", { workspace_id: id });
 }
 
@@ -260,63 +261,12 @@ const flatEntries = computed(() => {
   return all;
 });
 
-// --- drop resolution ---------------------------------------------------------
-// `index` is the dragged row's slot in the flat list (headers included).
-// `extra.side` resolves the ambiguous boundary slots: "above" nests with the
-// row above (e.g. last item of a group), "below" with the row below (right
-// after the group, outside it) - chosen by the pointer's X position mid-drag.
-// Dragging a group HEADER moves the whole block (extra.block).
-function handleMove(id, index, extra) {
-  // Use the order currently rendered, including optimistic reorder overrides.
-  // The host-provided `index` fields can lag behind that view for one or more
-  // frames after a bulk or group move.
-  const ws = visibleWorkspaces();
-
-  if (extra && extra.block && id.startsWith("h:")) {
-    // Whole-group move. workspace.group.move is NOT usable here: its
-    // to_index is a group-slot index (position among groups, clamped to the
-    // pin tier), so a tabs index overshoots to "last group" and a drop
-    // between ungrouped rows is unreachable. Instead send the full tabs
-    // order with the block extracted and re-inserted contiguously (anchor
-    // first) at the drop slot - the app's contiguity normalization keeps it.
-    const gid = id.slice(2);
-    const memberIds = new Set(membersOf(gid).map((w) => w.id));
-    const entries = flatEntries().filter((e) => e.id !== id && e.groupId !== gid);
-    // The next entry that stays put anchors the drop. A header counts too:
-    // dropping right above a (possibly collapsed) group means "before its
-    // anchor", not "after its hidden members".
-    let at = index;
-    // A group can't land inside another group. A drop between another group's
-    // rows snaps to that group's nearer edge: top half -> before it, bottom
-    // half -> after it. (Left alone, cmux pulls the block out somewhere else.)
-    const inside = entries[at];
-    if (inside && inside.kind === "ws" && inside.groupId) {
-      const g2 = inside.groupId;
-      let start = at; while (start > 0 && entries[start - 1].groupId === g2) start -= 1;
-      let end = at; while (end + 1 < entries.length && entries[end + 1].groupId === g2) end += 1;
-      if (at > start) at = (at - start) <= (end + 1 - at) ? start : end + 1;
-    }
-    const nextEntry = entries.slice(at).find((e) => e.kind === "ws" || e.kind === "header");
-    const nextId = nextEntry
-      ? (nextEntry.kind === "header" ? groupById(nextEntry.groupId)?.anchorId : nextEntry.wsId)
-      : null;
-    const anchorId = groupById(gid)?.anchorId;
-    const blockIds = ws.map((x) => x.id).filter((x) => memberIds.has(x));
-    if (anchorId && blockIds.includes(anchorId)) {
-      blockIds.splice(blockIds.indexOf(anchorId), 1);
-      blockIds.unshift(anchorId);
-    }
-    const rest = ws.map((x) => x.id).filter((x) => !memberIds.has(x));
-    let insertAt = nextId ? rest.indexOf(nextId) : rest.length;
-    if (insertAt < 0) insertAt = rest.length;
-    const full = [...rest.slice(0, insertAt), ...blockIds, ...rest.slice(insertAt)];
-    setOrderOverride(full); // paint the new order now; reorder_many echoes behind it
-    cmux("workspace.reorder_many", { workspace_ids: JSON.stringify(full) });
-    return;
-  }
-
+// Where a row drop lands: the group it joins (container) and the tab it goes
+// before. Shared by the drop itself and the live drop-target highlight, so
+// the highlighted group is always the one the tab actually joins.
+function resolveDrop(id, index, extra, ws) {
   const dragged = ws.find((w) => w.id === id);
-  if (!dragged) return;
+  if (!dragged) return null;
 
   // Dragging a row that is part of the multi-selection moves the WHOLE
   // selection: the visible selected rows gather contiguously at the drop
@@ -376,6 +326,68 @@ function handleMove(id, index, extra) {
     container = (prev && prev.groupId) || (nextAny && nextAny.groupId) || dragged.group || null;
   }
 
+  return { dragged, movingIds, moving, bulk, nextWorkspace, container };
+}
+
+// --- drop resolution ---------------------------------------------------------
+// `index` is the dragged row's slot in the flat list (headers included).
+// `extra.side` resolves the ambiguous boundary slots: "above" nests with the
+// row above (e.g. last item of a group), "below" with the row below (right
+// after the group, outside it) - chosen by the pointer's X position mid-drag.
+// Dragging a group HEADER moves the whole block (extra.block).
+function handleMove(id, index, extra) {
+  // Use the order currently rendered, including optimistic reorder overrides.
+  // The host-provided `index` fields can lag behind that view for one or more
+  // frames after a bulk or group move.
+  const ws = visibleWorkspaces();
+
+  if (extra && extra.block && id.startsWith("h:")) {
+    // Whole-group move. workspace.group.move is NOT usable here: its
+    // to_index is a group-slot index (position among groups, clamped to the
+    // pin tier), so a tabs index overshoots to "last group" and a drop
+    // between ungrouped rows is unreachable. Instead send the full tabs
+    // order with the block extracted and re-inserted contiguously (anchor
+    // first) at the drop slot - the app's contiguity normalization keeps it.
+    const gid = id.slice(2);
+    const memberIds = new Set(membersOf(gid).map((w) => w.id));
+    const entries = flatEntries().filter((e) => e.id !== id && e.groupId !== gid);
+    // The next entry that stays put anchors the drop. A header counts too:
+    // dropping right above a (possibly collapsed) group means "before its
+    // anchor", not "after its hidden members".
+    let at = index;
+    // A group can't land inside another group. A drop between another group's
+    // rows snaps to that group's nearer edge: top half -> before it, bottom
+    // half -> after it. (Left alone, cmux pulls the block out somewhere else.)
+    const inside = entries[at];
+    if (inside && inside.kind === "ws" && inside.groupId) {
+      const g2 = inside.groupId;
+      let start = at; while (start > 0 && entries[start - 1].groupId === g2) start -= 1;
+      let end = at; while (end + 1 < entries.length && entries[end + 1].groupId === g2) end += 1;
+      if (at > start) at = (at - start) <= (end + 1 - at) ? start : end + 1;
+    }
+    const nextEntry = entries.slice(at).find((e) => e.kind === "ws" || e.kind === "header");
+    const nextId = nextEntry
+      ? (nextEntry.kind === "header" ? groupById(nextEntry.groupId)?.anchorId : nextEntry.wsId)
+      : null;
+    const anchorId = groupById(gid)?.anchorId;
+    const blockIds = ws.map((x) => x.id).filter((x) => memberIds.has(x));
+    if (anchorId && blockIds.includes(anchorId)) {
+      blockIds.splice(blockIds.indexOf(anchorId), 1);
+      blockIds.unshift(anchorId);
+    }
+    const rest = ws.map((x) => x.id).filter((x) => !memberIds.has(x));
+    let insertAt = nextId ? rest.indexOf(nextId) : rest.length;
+    if (insertAt < 0) insertAt = rest.length;
+    const full = [...rest.slice(0, insertAt), ...blockIds, ...rest.slice(insertAt)];
+    setOrderOverride(full); // paint the new order now; reorder_many echoes behind it
+    cmux("workspace.reorder_many", { workspace_ids: JSON.stringify(full) });
+    return;
+  }
+
+  const r = resolveDrop(id, index, extra, ws);
+  if (!r) return;
+  const { dragged, movingIds, moving, bulk, nextWorkspace, container } = r;
+
   for (const rid of movingIds) {
     const row = ws.find((w) => w.id === rid);
     if (!row) continue;
@@ -424,6 +436,40 @@ const isWorking = (w) => !!w && !(w.unread > 0) &&
   (w.status == null || w.status === "working") &&
   (w.agents ?? []).some((a) => a.status === "working");
 const dotStep = () => Math.floor(data.clock()?.epoch ?? 0) % 3;
+
+// "Finished" badge the sidebar raises itself. cmux holds its own unread badge
+// back while Claude has anything still going in the background (a helper
+// agent, a background command, a scheduled wakeup), even with
+// notifications.agentTurnComplete = "always", and sometimes never releases it.
+// So: a tab you're not on that goes from working to not working gets a 1 until
+// you open it, cmux's own badge takes over, or it starts working again.
+const runningNow = (w) => (w.status == null || w.status === "working") &&
+  (w.agents ?? []).some((a) => a.status === "working");
+const wasRunning = new Map();
+const doneUnseen = new Set();
+const [doneTick, setDoneTick] = signal(0);
+computed(() => {
+  let changed = false;
+  for (const w of data.workspaces() ?? []) {
+    const running = runningNow(w);
+    if (w.selected || w.unread > 0 || running) {
+      if (doneUnseen.delete(w.id)) changed = true;
+    } else if (wasRunning.get(w.id)) {
+      doneUnseen.add(w.id); changed = true;
+    }
+    wasRunning.set(w.id, running);
+  }
+  if (changed) setDoneTick(doneTick() + 1);
+});
+function clearDone(id) {
+  if (doneUnseen.delete(id)) setDoneTick(doneTick() + 1);
+}
+// Number on a tab's badge: cmux's unread count, else 1 for a finish it held back.
+const badgeCount = (w) => {
+  doneTick();
+  if (!w) return 0;
+  return w.unread > 0 ? w.unread : (doneUnseen.has(w.id) ? 1 : 0);
+};
 
 // --- tab icons ---------------------------------------------------------------------
 // A custom icon is stored in the workspace description as "[icon:<sf-symbol>]" (cmux
@@ -499,8 +545,11 @@ function workspaceMenu(w) {
     ]),
     Button(() => (w()?.pinned ? "Unpin" : "Pin"), () =>
       cmux("workspace.action", { action: w()?.pinned ? "unpin" : "pin", workspace_id: w().id })),
-    Button(() => (w()?.unread > 0 ? "Mark as Read" : "Mark as Unread"), () =>
-      cmux("workspace.action", { action: w()?.unread > 0 ? "mark_read" : "mark_unread", workspace_id: w().id })),
+    Button(() => (badgeCount(w()) > 0 ? "Mark as Read" : "Mark as Unread"), () => {
+      const read = badgeCount(w()) > 0;
+      clearDone(w().id);
+      cmux("workspace.action", { action: read ? "mark_read" : "mark_unread", workspace_id: w().id });
+    }),
     Divider(),
     Menu("Move", [
       Button("Move Up", act("move_up")),
@@ -555,17 +604,17 @@ function workspaceRow(w, entry) {
         .paddingTrailing(4)
         .hideOnHover(),
       // Unread badge at rest; on hover it yields to the close button.
-      Text(() => (w()?.unread > 0 ? String(w().unread) : ""))
+      Text(() => (badgeCount(w()) > 0 ? String(badgeCount(w())) : ""))
         .font("caption2").bold().color("white")
-        .paddingHorizontal(() => (w()?.unread > 0 ? 5 : 0))
-        .paddingVertical(() => (w()?.unread > 0 ? 1 : 0))
-        .background(() => (w()?.unread > 0 ? "#E4573D" : null))
+        .paddingHorizontal(() => (badgeCount(w()) > 0 ? 5 : 0))
+        .paddingVertical(() => (badgeCount(w()) > 0 ? 1 : 0))
+        .background(() => (badgeCount(w()) > 0 ? "#E4573D" : null))
         .cornerRadius(7)
         .hideOnHover(),
       // Pin marker shows when pinned and no unread badge claims the slot.
       Image("pin.fill")
         .font(8).color("tertiary")
-        .opacity(() => (w()?.pinned && !(w()?.unread > 0) ? 1 : 0))
+        .opacity(() => (w()?.pinned && !(badgeCount(w()) > 0) ? 1 : 0))
         .hideOnHover(),
       // Circular close: uniform padding around the glyph + full-round corner
       // (the background hugs content+padding, so padding IS the circle size).
