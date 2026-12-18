@@ -433,8 +433,9 @@ const hasAgent = (w) => !!w && (w.agents ?? []).some((a) => a.status !== "ended"
 // that started background work). cmux's resolved status lane is reliable, so the
 // dots need both to agree.
 //
-// cmux can also miss a turn's end entirely (its Stop hook gives up silently
-// when cmux doesn't answer within 0.5s), leaving an agent "working" forever.
+// cmux can also miss a turn's end entirely (it drops the Stop hook when
+// Claude's final reply is long, manaflow-ai/cmux#25096), leaving an agent
+// "working" forever.
 // While Claude really works, its hooks report activity every few seconds, so
 // "working" with no activity for STALE_SECONDS counts as finished.
 const STALE_SECONDS = 300;
