@@ -14,7 +14,7 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 
 ## What it does
 
-**Groups.** Click **＋ New group**, type a name and press Return. Hover a group label for **⊕** (new tab in the group) and the chevron (collapse).
+**Groups.** Click **＋ New group**, type a name and press Return. Hover a group label for **⊕** (new tab in the group) and the chevron (collapse). The group holding the tab you're on always shows its ⊕, and right-clicking any group label offers **New Chat**.
 
 **Drag and drop.** Drag tabs from one group to another, or drag a group's label to move the whole group.
 

@@ -640,6 +640,8 @@ function workspaceRow(w, entry) {
         .paddingVertical(() => (badgeCount(w()) > 0 ? 1 : 0))
         .background(() => (badgeCount(w()) > 0 ? "#E4573D" : null))
         .cornerRadius(7)
+        // The selected tab's X takes this slot (you're already looking at it).
+        .opacity(() => (isSelected(w()) && !isWorking(w()) ? 0 : 1))
         .hideOnHover(),
       // Pin marker shows when pinned and no unread badge claims the slot.
       Image("pin.fill")
@@ -695,6 +697,15 @@ function workspaceEditRow(w, entry) {
     .frame({ maxWidth: "infinity" });
 }
 
+function newInGroupButton(groupId) {
+  return Image("plus.circle")
+    .font(12).color("secondary")
+    .frame({ width: 18, height: 18 })
+    .cornerRadius(9)
+    .hoverBackground("#7f7f7f33")
+    .onTap(() => cmux("workspace.group.new_workspace", { group_id: groupId }));
+}
+
 function groupHeader(groupId) {
   const g = () => groupById(groupId) ?? { id: groupId, name: "", collapsed: false, pinned: false };
   const anchor = () => (data.workspaces() ?? []).find((w) => w.id === g().anchorId);
@@ -709,13 +720,14 @@ function groupHeader(groupId) {
     Text(() => (isCollapsed(g()) ? String(membersOf(groupId).length) : ""))
       .font(11).monospaced().color("tertiary"),
     Spacer(),
-    Image("plus.circle")
-      .font(12).color("secondary")
-      .frame({ width: 18, height: 18 })
-      .cornerRadius(9)
-      .hoverBackground("#7f7f7f33")
-      .showOnHover()
-      .onTap(() => cmux("workspace.group.new_workspace", { group_id: groupId })),
+    // New-chat button, revealed on hover. The group holding the tab you're
+    // on always shows it too, since cmux's hover tracking can stop working
+    // while cmux is the active app (same fallback as the selected tab's X).
+    ZStack({}, [
+      newInGroupButton(groupId).showOnHover(),
+      newInGroupButton(groupId)
+        .opacity(() => (membersOf(groupId).some(isSelected) ? 1 : 0)),
+    ]),
     Image("chevron.right")
       .font(10).weight("semibold").color("secondary")
       .rotation(() => (isCollapsed(g()) ? 0 : 90))
@@ -737,6 +749,7 @@ function groupHeader(groupId) {
     .onTap(() => toggleCollapse(g()))
     .onDoubleTap(() => setEditingId("h:" + groupId))
     .contextMenu([
+      Button("New Chat", () => cmux("workspace.group.new_workspace", { group_id: groupId })),
       Button("Rename Group", () => setEditingId("h:" + groupId)),
       Button(() => (isCollapsed(g()) ? "Expand" : "Collapse"), () => toggleCollapse(g())),
       Button(() => (g().pinned ? "Unpin Group" : "Pin Group"), () =>
