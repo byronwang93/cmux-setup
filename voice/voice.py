@@ -49,8 +49,10 @@ WAKE = re.compile(
     r"^(?:(?:um|uh|okay|ok|so|yeah) )?(?:"
     r"(?:hey|hay|hi|he|a|okay|ok) (?:%s|%s)|(?:kc|jc|casey|k c|j c) (?:marks?|mox|mux|max|mucks?)|%s)(?= |$)"
     % (CMUX, LOOSE, CMUX))
-# Further off still ("hey Mark, read roblox"): only believed when a command follows.
-NEAR = re.compile(r"^(?:(?:hey|hay) %s|(?:a c|ac|co|jc|kc)(?: %s)?)(?= )" % ((r"(?:marks?|mocks?|max|mucks?|mux|co|c|see)",) * 2))
+# Further off still ("hey Mark", "hey CMA", "hey C Max"): only believed when a command
+# follows. Names of other assistants never count.
+NEAR = re.compile(r"^(?:(?:hey|hay) (?!siri|claude|google|alexa)(?:[ckms]\w*)(?: (?:marks?|mocks?|max|mucks?|mux|much|co|c|see))?|"
+                  r"(?:a c|ac|co|jc|kc)(?: (?:marks?|mocks?|max|mucks?|mux|c|see))?)(?= )")
 WAKE_LATER = re.compile(r"(?:^| )(?:hey|hay) %s(?= |$)" % CMUX)
 
 

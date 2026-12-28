@@ -52,13 +52,14 @@ class Wake(unittest.TestCase):
         for t, want in [("Hey cmux, read robots", "read robots"), ("Cmux read robots", "read robots"), ("hey see Mark repeat that", "repeat that"),
                         ("KC Mark repeat that", "repeat that"), ("hey Mark repeat that", "repeat that"), ("AC mark compact this.", "compact this."),
                         ("CO what needs me", "what needs me"), ("hey see what needs me", "what needs me"), ("hey cmux mark compact this", "compact this"),
+                        ("hey CMA read Robots", "read robots"), ("hey C Max tell robots hi", "tell robots hi"),
                         ("so anyway hey cmux stop", "stop"), ("hey cmux", "")]:
             got = v.after_wake(t)
             self.assertIsNotNone(got, t); self.assertEqual(v.norm(got), v.norm(want), t)
 
     def test_not_for_us(self):
         for t in ["hey Mark, how are you?", "I was talking to Mark about the trip", "see you later", "much better", "read the news",
-                  "what time is dinner", "I use cmux for that", "see what I mean", "hey what's up"]:
+                  "what time is dinner", "I use cmux for that", "see what I mean", "hey what's up", "hey Siri stop", "hey Claude read this", "hey Karen dinner is ready"]:
             self.assertIsNone(v.after_wake(t), t)
 
 
