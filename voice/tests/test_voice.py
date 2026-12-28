@@ -18,7 +18,7 @@ class FakeCmux:
     def select(self, t): self.calls.append(("select", t["id"]))
     def submit(self, t, text):
         if self.fail: raise v.CmuxError("draft")
-        self.calls.append(("submit", t["id"], text))
+        self.raw = text; self.calls.append(("submit", t["id"], text.replace(v.VOICE_NOTE, "")))
     def new_tab(self, n, g, f): self.calls.append(("new", n, g and g["name"]))
     def pending(self): return self.items
     def answer_permission(self, i, ok): self.calls.append(("permission", i, ok))
@@ -131,9 +131,58 @@ class Commands(Base):
         self.hear("hey cmux tell robots hello"); self.v.heard("send it", overlap=True); self.assertEqual(self.c.calls, [])
 
 
+class Sounds(Base):
+    def names(self): return [x["name"] for x in self.e.sent if x["cmd"] == "sound"]
+
+    def test_start_and_end(self):
+        self.v.partial("hey"); self.assertEqual(self.names(), [])
+        self.v.partial("hey cmux"); self.v.partial("hey cmux go to"); self.assertEqual(self.names(), ["Glass"])
+        self.v.heard("hey cmux go to kitchen"); self.assertEqual(self.names(), ["Glass", "Bottle"]); self.finish()
+        self.v.heard("hey cmux list my tabs"); self.assertEqual(self.names(), ["Glass", "Bottle"] * 2)
+
+    def test_wait_for_ding_then_talk(self):
+        self.now += 100
+        self.v.partial("hey Mark"); self.v.heard("hey Mark"); self.assertEqual(self.names(), ["Glass"]); self.assertEqual(self.v.n, 0)
+        self.v.heard("go to kitchen"); self.assertEqual(self.c.calls, [("select", "kitchen")])
+
+    def test_chatter_is_silent(self):
+        self.v.partial("what's for dinner"); self.v.heard("what's for dinner"); self.v.heard("hey Mark, how are you"); self.assertEqual(self.names(), [])
+
+    def test_wake_interrupts_speech(self):
+        self.v.say("a long thing"); self.v.partial("hey cmux"); self.assertIn({"cmd": "hush"}, self.e.sent)
+
+
+class Short(Base):
+    LONG = "First part. " + "This is a sentence of words. " * 30
+
+    def test_voice_prompts_ask_for_tldr(self):
+        self.hear("hey cmux tell robots hello"); self.hear("send"); self.assertTrue(self.c.raw.startswith("hello")); self.assertIn("TL;DR:", self.c.raw)
+        self.hear("hey cmux compact robots"); self.assertEqual(self.c.raw, "/compact")
+
+    def test_reads_tldr_then_more(self):
+        self.reply("robots", self.LONG + "\n\n**TL;DR:** Fixed the score. Ship it?")
+        self.assertEqual(self.hear("hey cmux read robots"), "robots. Fixed the score. Ship it? Say more for the full reply.")
+        self.assertTrue(self.hear("more").startswith("First part."))
+        self.assertNotIn("TL;DR", " ".join(self.v.more))
+
+    def test_announces_the_tldr(self):
+        self.v.poll(first=True); self.reply("robots", self.LONG + "\n\nTL;DR: All done.", "u2"); self.v.poll()
+        self.assertIn("robots. All done.", self.v.last_said); self.assertEqual(self.v.unheard, [])
+
+    def test_long_reply_is_summarised(self):
+        asked = []; self.v.ask = lambda n, q, c, system=None: asked.append((n, system)); self.reply("robots", self.LONG)
+        self.v.heard("hey cmux read robots"); self.assertEqual(asked, [(1, v.SUMMARY)])
+        self.v.answered(1, {"say": "It fixed the score."}); self.assertEqual(self.v.last_said, "robots. It fixed the score. Say more for the full reply."); self.finish()
+        self.assertTrue(self.hear("read the whole thing").startswith("First part."))
+        self.v.heard("hey cmux read robots"); self.v.answered(2, {}, "offline"); self.assertTrue(self.v.last_said.startswith("robots. First part."))
+
+    def test_short_reply_read_as_is(self):
+        self.v.ask = lambda *a, **k: self.fail("no need"); self.reply("robots", "Fixed it."); self.assertEqual(self.hear("hey cmux read robots"), "robots. Fixed it.")
+
+
 class OwnWords(Base):
     def setUp(self):
-        super().setUp(); self.asked = []; self.v.ask = lambda n, q, c: self.asked.append((n, q, c))
+        super().setUp(); self.asked = []; self.v.ask = lambda n, q, c, system=None: self.asked.append((n, q, c))
 
     def test_question_is_answered(self):
         self.reply("todo", "I built the calendar."); self.v.config["groups"] = ["Personal"]; self.reply("api alerts", "SECRET")

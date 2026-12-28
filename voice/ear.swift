@@ -237,7 +237,7 @@ Task { @MainActor in
     switch o["cmd"] as? String {
     case "say": mouth.say(o["id"] as? String ?? "", o["text"] as? String ?? "")
     case "hush": mouth.synth.stopSpeaking(at: .immediate)
-    case "sound": if !mute { NSSound(named: o["name"] as? String ?? "Tink")?.play() }
+    case "sound": if !mute { let s = NSSound(named: o["name"] as? String ?? "Tink"); s?.stop(); s?.play() }
     case "pause": ear.pause = o["seconds"] as? Double ?? 1.2
     case "words": await ear.words(o["list"] as? [String] ?? [])
     default: break

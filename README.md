@@ -38,7 +38,7 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 
 | Say | It |
 |---|---|
-| "Read roblox" | reads Claude's latest reply in that tab ("more" continues a long one) |
+| "Read roblox" | reads a short version of Claude's latest reply in that tab ("more" for the rest) |
 | "Tell roblox to add a menu" | repeats your prompt back and sends it when you say "send" (or "change it", "cancel") |
 | "Go to roblox" | switches tabs; after that, "read this" and "reply…" mean that tab |
 | "Compact this" | compacts the chat |
@@ -48,6 +48,10 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 | "Stop listening" | turns voice mode off |
 
 Or ask in your own words: "hey cmux, give me an overview of what roblox did", "what's left to do here?". Anything that isn't one of the phrases above goes to your own `claude` with the recent chat from your tabs, so it uses a little of your Claude plan (set `"model": ""` to turn that off).
+
+A ding means it caught "hey cmux", and a lower sound means it has stopped listening and is working on it. You can say it all in one go or wait for the ding.
+
+Replies are kept short: long ones are cut down to a sentence or two (by the same `claude`), and prompts you send by voice ask for a "TL;DR" line at the end, which is what gets read. Say "more" for the full reply.
 
 There's nothing to say at the end; just stop talking. It waits about 1 second after a command and 2 after a prompt.
 
