@@ -5,7 +5,7 @@
 //   {"cmd":"hush"}                        stop speaking, drop the queue
 //   {"cmd":"sound","name":"Tink"}         play a system sound
 //   {"cmd":"pause","seconds":1.2}         silence that ends an utterance
-//   {"cmd":"words","list":["cmux"]}       words the recogniser should expect
+//   {"cmd":"words","list":["Pikachu"]}       words the recogniser should expect
 // stdout  one JSON event per line: ready, partial, heard, spoke, error
 //
 //   ear --file clip.wav   listens to a file at real-time speed instead of the mic (tests)
@@ -102,12 +102,12 @@ final class Meter: @unchecked Sendable {
   var overlapped = false          // someone (maybe us, through the speakers) spoke while we did
   var shown = ""
 
-  init(mouth: Mouth, model: SFSpeechLanguageModel.Configuration?) {
+  init(mouth: Mouth) {
     self.mouth = mouth
     transcriber = DictationTranscriber(
       locale: Locale(identifier: "en-US"),
-      contentHints: model.map { [.customizedLanguage(modelConfiguration: $0)] } ?? [],
-      transcriptionOptions: [.punctuation], reportingOptions: [.volatileResults, .frequentFinalization, .alternativeTranscriptions],
+      contentHints: [],
+      transcriptionOptions: [.punctuation], reportingOptions: [.volatileResults, .frequentFinalization],
       attributeOptions: [.audioTimeRange])
     analyzer = SpeechAnalyzer(modules: [transcriber])
   }
@@ -136,11 +136,7 @@ final class Meter: @unchecked Sendable {
   func readResults() async {
     do {
       for try await r in transcriber.results {
-        var text = String(r.text.characters)
-        // The wake word is often the second guess: "hey Mark" with "hey cmux" behind it.
-        if settled.isEmpty, !text.lowercased().contains("cmux"),
-          let better = r.alternatives.prefix(5).map({ String($0.characters) })
-            .first(where: { $0.lowercased().trimmingCharacters(in: .whitespaces).hasPrefix("hey cmux") }) { text = better }
+        let text = String(r.text.characters)
         if r.isFinal {
           settled.append((r.range.start.seconds, text)); tail = ""
           settledTo = max(settledTo, r.range.end.seconds)
@@ -246,38 +242,11 @@ final class Meter: @unchecked Sendable {
   }
 }
 
-// MARK: the word "cmux"
-
-// Teaches the recogniser how "cmux" sounds; otherwise it hears "see Mark". Built once
-// and kept in ~/Library/Caches/cmux-voice.
-func cmuxModel() async -> SFSpeechLanguageModel.Configuration? {
-  let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "cmux-voice/v1")
-  let asset = dir.appending(path: "words.bin")
-  let config = SFSpeechLanguageModel.Configuration(languageModel: dir.appending(path: "lm"), vocabulary: dir.appending(path: "vocab"))
-  if FileManager.default.fileExists(atPath: dir.appending(path: "lm").path) { return config }
-  do {
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let data = SFCustomLanguageModelData(locale: Locale(identifier: "en_US"), identifier: "cmux-voice", version: "1") {
-      SFCustomLanguageModelData.CustomPronunciation(grapheme: "cmux", phonemes: ["s i m V k s"])
-      SFCustomLanguageModelData.PhraseCount(phrase: "hey cmux", count: 2000)
-      for next in ["read", "tell", "go to", "repeat that", "stop", "list my tabs", "what needs me", "new tab", "compact this", "send"] {
-        SFCustomLanguageModelData.PhraseCount(phrase: "hey cmux \(next)", count: 500)
-      }
-    }
-    try await data.export(to: asset)
-    try await SFSpeechLanguageModel.prepareCustomLanguageModel(for: asset, configuration: config)
-    return config
-  } catch {
-    emit(["event": "status", "message": "couldn't teach the recogniser the word cmux: \(error.localizedDescription)"])
-    return nil
-  }
-}
-
 // MARK: main
 
 let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "cmux voice mode")
 Task { @MainActor in
-  let mouth = Mouth(), ear = Ear(mouth: mouth, model: await cmuxModel())
+  let mouth = Mouth(), ear = Ear(mouth: mouth)
   if filePath == nil, await !AVCaptureDevice.requestAccess(for: .audio) {
     fail("cmux isn't allowed to use the microphone. Turn it on in System Settings, Privacy and Security, Microphone.")
   }

@@ -51,12 +51,14 @@ function toggleVoice() {
   if (on) cmux("workspace.create", { title: VOICE_TITLE, initial_command: VOICE_START, focus: false });
 }
 
-const VOICE_LABELS = { off: "Voice mode", starting: "Starting…", listening: "Say “hey cmux”", open: "Listening…",
+const VOICE_LABELS = { off: "Voice mode", starting: "Starting…", listening: "Listening", open: "Listening…",
   speaking: "Speaking", thinking: "Thinking…", asking: "Waiting for you", error: "Voice mode stopped" };
 const VOICE_COLORS = { listening: "#4CAF50", open: "#4CAF50", speaking: "#3E8ED0", thinking: "#8E5BD9", asking: "#E0A030", error: "#E5484D" };
 
 // The second line is a list of nought or one, so with nothing to say it takes no room.
-const voiceLines = computed(() => (voice().text ? ["text"] : []));
+// While idle, voice.py sends what to say ("Say “hey Pikachu”") and that's the label itself.
+const voiceIdle = () => voice().state === "listening" && !!voice().text;
+const voiceLines = computed(() => (voice().text && !voiceIdle() ? ["text"] : []));
 
 function voiceRow() {
   return VStack({ spacing: 2, alignment: "leading" }, [
@@ -64,7 +66,7 @@ function voiceRow() {
       Image(() => (voice().state === "off" ? "mic" : voice().state === "speaking" ? "speaker.wave.2.fill" : "mic.fill"))
         .font(10).weight("semibold").color(() => VOICE_COLORS[voice().state] ?? "tertiary")
         .frame({ width: 14, height: 14 }),
-      Text(() => VOICE_LABELS[voice().state] ?? "Voice mode").font(12).lineLimit(1).layoutPriority(2)
+      Text(() => (voiceIdle() ? voice().text : VOICE_LABELS[voice().state] ?? "Voice mode")).font(12).lineLimit(1).layoutPriority(2)
         .color(() => (voice().state === "off" ? "tertiary" : "secondary")),
       Spacer({ minLength: 0 }),
       Circle({ size: 6 }).fill(() => VOICE_COLORS[voice().state] ?? "clear"),

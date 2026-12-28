@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Voice mode for cmux: say "hey cmux, ..." to hear and answer the Claude in each tab.
+"""Voice mode for cmux: say "hey Pikachu, ..." to hear and answer the Claude in each tab.
 
 Runs in its own cmux tab, which the sidebar shows as the voice row. `ear` does the
 listening and speaking on this Mac; this file decides what the words mean and talks
 to cmux through its CLI. Set phrases are handled here at once. Anything else said after
-"hey cmux" goes to a small Claude call (your own `claude`), which answers from what's in
+"hey Pikachu" goes to a small Claude call (your own `claude`), which answers from what's in
 your tabs or picks one of the set commands; prompts it writes still need your "send".
 """
 import difflib
@@ -25,10 +25,11 @@ LOG = HOME + "/Library/Logs/cmux-voice.log"
 DEFAULTS = {
     "groups": [],            # only read and prompt tabs in these groups; [] = all
     "new_tab_folder": "~",
+    "wake_word": "Pikachu",  # said after "hey"; a real word works far better than a made-up one
     "model": "sonnet",       # answers anything that isn't a set phrase; "" = off
     "off_after_minutes": 60,  # switch off after this long without a command
 }
-FOLLOW_UP = 10   # seconds after speaking when "hey cmux" isn't needed
+FOLLOW_UP = 10   # seconds after speaking when "hey Pikachu" isn't needed
 CONFIRM = 25     # seconds to answer "Send it?"
 CHUNK = 40       # words of a reply read before stopping for "more"
 
@@ -45,58 +46,39 @@ def norm(text):
     return " ".join(t[0] for t in tokens(text))
 
 
-# What the recogniser writes for "hey cmux". The loose spellings are ordinary words
-# ("see Mark"), so they only count right after a "hey"-like word, at the start. Plain
-# "hey Mark" is in there because it's the commonest mishearing of all.
-CMUX = r"(?:cmux|c mux|see mux|sea mux|cmucks|cmax|cmox|seamux|seemux)"
-LOOSE = r"(?:(?:c|see|sea|si|seam) ?(?:marks?|mucks?|max|mocks?|mox|mugs?|much|mix|mark's))"
-WAKE = re.compile(
-    r"^(?:(?:um|uh|okay|ok|so|yeah) )?(?:"
-    r"(?:hey|hay|hi|he|a|okay|ok) (?:%s|%s)|(?:hey|hay|he) (?:marks?|max|mux|mucks?|mox|cma|c|see)|(?:kc|jc|casey|k c|j c) (?:marks?|mox|mux|max|mucks?)|%s)(?= |$)"
-    % (CMUX, LOOSE, CMUX))
-# Further off still ("hey Mark", "hey CMA", "hey C Max"): only believed when a command
-# follows. Names of other assistants never count.
-NEAR = re.compile(r"^(?:(?:hey|hay) (?!siri|claude|google|alexa)(?:[ckms]\w*)(?: (?:marks?|mocks?|max|mucks?|mux|much|co|c|see))?|"
-                  r"(?:a c|ac|co|jc|kc)(?: (?:marks?|mocks?|max|mucks?|mux|c|see))?)(?= )")
-# "Hey Mark" and nothing else: someone waiting for the ding before they go on.
-BARE = re.compile(r"^(?:hey|hay) (?:%s|cma|c m a)$" % LOOSE.replace("(?:c|see|sea|si|seam) ?", "(?:(?:c|see|sea|si|seam) ?)?"))
-WAKE_LATER = re.compile(r"(?:^| )(?:hey|hay) %s(?= |$)" % CMUX)
+HEY = {"hey", "hay", "hi", "okay", "ok"}
+# As the first word, "hey" also comes out as "Play", "Type", "Pay"... so there anything counts
+# except words that mean someone is talking about one. A missed call is worse than a stray ding.
+ABOUT = set("the my your his her our their this that these those an another one some every no i and or of is was for with".split())
+HEY_FIRST = HEY | {"he", "a", "pay", "play", "type", "um", "uh", "so"}  # all that count over our own voice
+WAKE_WORD = DEFAULTS["wake_word"]  # main() sets it from the config
 
 
-def strip_wake(text):
-    """What follows the wake word in something already known to start with it."""
-    got = after_wake(text)
-    if got is not None:
-        return got
+def after_wake(text, strict=False):
+    """The part of `text` after "hey Pikachu", or None when it isn't there.
+
+    Allows for near misses ("peek a chu"). The word alone counts at the very start, unless
+    `strict`; later in a sentence it needs its "hey", so talking about Pikachu is fine.
+    """
     toks = tokens(text)
     words = [t[0] for t in toks]
-    used = 0
-    if words and words[0] in ("hey", "hay", "hi", "ok", "okay"):
-        used = 1
-        if len(words) > 1 and re.match(r"[ckms]", words[1]):
-            used = 2
-            if len(words) > 2 and re.match(r"(?:marks?|mocks?|max|mucks?|mux|much|co|c|see)$", words[2]):
-                used = 3
-    return text[toks[used][1]:] if used < len(toks) else ""
+    want = norm(WAKE_WORD).replace(" ", "")
+    end = None
 
+    def fit(i):
+        """How well the word sits at i, and minus how many words it takes up there."""
+        return max([(difflib.SequenceMatcher(None, "".join(words[i:i + n]), want).ratio(), -n)
+                    for n in (1, 2, 3) if i + n <= len(words)] or [(0, 0)])
 
-def after_wake(text):
-    """The part of `text` after "hey cmux", or None when it isn't there."""
-    n = norm(text)
-    later = list(WAKE_LATER.finditer(n))
-    m = later[-1] if later else WAKE.search(n)
-    toks = tokens(text)
-    if BARE.match(n):
-        return ""
-    if not m:
-        m = NEAR.search(n)
-        if not m or parse(text[toks[len(n[:m.end()].split())][1]:])[0] in ("unknown", "wake"):
-            return None
-    used = len(n[:m.end()].split())
-    # "hey cmux mark compact this": the end of "cmux" heard twice.
-    if used < len(toks) - 1 and toks[used][0] in ("mark", "marks", "mux", "mucks") and parse(text[toks[used][1]:])[0] == "unknown":
-        used += 1
-    return text[toks[used][1]:] if used < len(toks) else ""
+    for i in range(len(words)):
+        if not ((i and words[i - 1] in HEY) or (i == 1 and (words[0] in HEY_FIRST if strict else words[0] not in ABOUT)) or (i == 0 and not strict)):
+            continue
+        score, n = fit(i)
+        if score >= 0.78 and score >= fit(i + 1)[0]:  # else it starts later: "the Pikachu"
+            end = i - n
+    if end is None:
+        return None
+    return text[toks[end][1]:] if end < len(toks) else ""
 
 
 # --- commands ------------------------------------------------------------------------
@@ -252,7 +234,8 @@ def speakable(md):
         s = re.sub(r"[*_]{1,3}(\S(?:.*?\S)?)[*_]{1,3}", r"\1", s)
         s = re.sub(r"(?:~?/)?(?:[\w.@-]+/)+([\w.@-]+)", r"\1", s)  # long paths: just the file
         s = s.replace("`", "").replace("→", " to ")
-        s = re.sub(r"\bcmux\b", "see-mux", s, flags=re.I)  # never says our own wake word
+        s = re.sub(r"\bcmux\b", "see-mux", s, flags=re.I)  # how it's pronounced
+        s = re.sub(r"\bhey,? (?=%s\b)" % re.escape(WAKE_WORD), "", s, flags=re.I)  # never wakes itself
         s = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]", "", s).strip()
         if s:
             out.append(s if re.search(r"[.!?:;,]$", s) else s + ".")
@@ -509,7 +492,7 @@ class Voice:
         self.speaking = set()      # ids handed to the ear and not finished
         self.last_said = ""
         self.more = []             # rest of the reply being read
-        self.open_until = 0.0      # until then "hey cmux" isn't needed
+        self.open_until = 0.0      # until then "hey Pikachu" isn't needed
         self.waiting = None        # ("send", tab, text) | ("dictate", tab) | ("permission", item, tab)
         self.current = None        # id of the tab last talked about
         self.seen = {}             # tab id -> uuid of the last reply we know of
@@ -526,7 +509,7 @@ class Voice:
         self.fallback = None       # (lead, chunks) read out if a summary doesn't come
         # The ding is a promise: whatever follows it gets an answer, never silence.
         self.dinged = False        # this utterance got its ding
-        self.invited = False       # "hey cmux" was said on its own; the next words are for us
+        self.invited = False       # "hey Pikachu" was said on its own; the next words are for us
         self.speaking_since = 0
         self.quiet = False         # no wake word: don't complain about what we can't match
 
@@ -598,9 +581,9 @@ class Voice:
 
     # hearing
 
-    def partial(self, text):
+    def partial(self, text, overlap=False):
         """Give someone dictating a prompt longer to think than someone giving a command."""
-        if text and not self.dinged and after_wake(text) is not None:
+        if text and not self.dinged and after_wake(text, overlap) is not None:
             self.ding()
         slow = bool(self.waiting and self.waiting[0] == "dictate") or bool(
             re.search(r"\b(?:tell|ask|reply|prompt|message|respond)\b", norm(text)))
@@ -609,24 +592,26 @@ class Voice:
             self.ear.send(cmd="pause", seconds=2.2 if slow else 1.1)
 
     def ding(self):
-        """Caught "hey cmux": go quiet and listen."""
+        """Caught "hey Pikachu": go quiet and listen."""
         self.dinged = True
         if self.speaking:
             self.hush()
         self.ear.send(cmd="sound", name="Glass")
 
     def heard(self, text, overlap=False):
-        if after_wake(text) is not None and not self.dinged:
+        if after_wake(text, overlap) is not None and not self.dinged:
             self.ding()
         named, self.dinged = self.dinged, False
         woke = named or self.invited
-        command = strip_wake(text) if named else text
+        command = after_wake(text) if named else text
+        if command is None:
+            command = text  # the last version of the words lost the name; it was there
         if overlap and not woke:
             return  # could be our own voice, coming back through the speakers
         if not woke and self.clock() > self.open_until:
             return
         self.log("  you:   " + text)
-        self.heard_text = "hey cmux, " + command.strip() if named and command.strip() else text
+        self.heard_text = "hey %s, " % WAKE_WORD + command.strip() if named and command.strip() else text
         self.last_command = self.clock()
         self.invited = False
         self.partial("")
@@ -984,7 +969,7 @@ class Voice:
     def show(self):
         state = "speaking" if self.speaking else "thinking" if self.asking else "asking" if self.waiting else (
             "open" if self.clock() < self.open_until else "listening")
-        return state, self.last_said if state in ("speaking", "asking") else "" if state == "listening" else self.heard_text
+        return state, self.last_said if state in ("speaking", "asking") else "Say “hey %s”" % WAKE_WORD if state == "listening" else self.heard_text
 
 
 def session_of(item):
@@ -1013,6 +998,7 @@ def describe(item):
 
 
 def main():
+    global WAKE_WORD
     config = dict(DEFAULTS)
     try:
         with open(CONFIG) as f:
@@ -1021,8 +1007,9 @@ def main():
         pass
     except ValueError as e:
         print("Ignoring %s: %s" % (CONFIG, e))
+    WAKE_WORD = str(config["wake_word"]).strip() or DEFAULTS["wake_word"]
     events, cmux = queue.Queue(), Cmux()
-    print("Voice mode. Say \"hey cmux, help\". Closing this tab turns it off.\n", flush=True)
+    print("Voice mode. Say \"hey %s, help\". Closing this tab turns it off.\n" % WAKE_WORD, flush=True)
     ear = Ear(events, os.environ.get("CMUX_VOICE_EAR", "").split())  # tests: --file clip.wav --mute
 
     def ask(number, question, context, system=BRAIN):
@@ -1055,12 +1042,12 @@ def main():
         kind = e.get("event")
         if kind == "ready":
             names = [spoken_name(t["title"]) for t in v.tabs()] + [g["name"] for g in v.groups]
-            ear.send(cmd="words", list=["hey cmux", "cmux", "compact"] + names)
+            ear.send(cmd="words", list=["hey " + WAKE_WORD, WAKE_WORD, "compact"] + names)
             v.poll(first=True)
             ready = True
             v.say("Voice mode on.")
         elif kind == "partial":
-            v.partial(e["text"])
+            v.partial(e["text"], e.get("overlap", False))
         elif kind == "heard":
             v.heard(e["text"], e.get("overlap", False))
         elif kind == "answer":
