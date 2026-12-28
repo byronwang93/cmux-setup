@@ -92,7 +92,7 @@ let mute = args.contains("--mute")
 
   func start() async throws {
     if let r = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-      emit(["event": "status", "message": "downloading the speech model"]); try await r.downloadAndInstall()
+      emit(["event": "status", "message": "loading the speech model (the first time can take a minute)"]); try await r.downloadAndInstall()
     }
     guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
       fail("speech recognition isn't available on this Mac")
