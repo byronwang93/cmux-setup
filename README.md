@@ -34,10 +34,36 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 
 **Closing tabs.** The tab you're on always shows an X; other tabs show it on hover. The X closes a tab for good, even with something still running, so it doesn't come back when cmux reopens. If Claude is mid-turn, the first click turns the X into a red **Close** and the second click closes.
 
+**Voice mode.** Hear and answer Claude from across the room with AirPods. Click **Voice mode** at the bottom of the sidebar, then start with "hey cmux":
+
+| Say | It |
+|---|---|
+| "Read roblox" | reads Claude's latest reply in that tab ("more" continues a long one) |
+| "Tell roblox to add a menu" | repeats your prompt back and sends it when you say "send" (or "change it", "cancel") |
+| "Go to roblox" | switches tabs; after that, "read this" and "reply…" mean that tab |
+| "Compact this" | compacts the chat |
+| "New tab in Projects called recipes" | opens a tab with Claude running |
+| "List my tabs", "What needs me?" | says what's open, or what's finished |
+| "Repeat that", "Stop", "Skip", "Help" | |
+| "Stop listening" | turns voice mode off |
+
+It also speaks up when Claude finishes in a tab, or needs permission (only the word "approve" approves). For 10 seconds after it speaks, you don't need "hey cmux". It turns itself off after an hour without a command.
+
+Speech is recognised and spoken on your Mac, at no cost. The microphone is on for as long as voice mode is, and the Mac is kept awake. Needs macOS 26 and Apple's command line tools. The first time, macOS asks to let cmux use the microphone, which covers anything you run in cmux. Right-click the row for a log.
+
+Optional settings go in `~/.config/cmux/voice.json`:
+
+```json
+{ "groups": ["Personal Projects"], "new_tab_folder": "~/Desktop", "off_after_minutes": 60 }
+```
+
+`groups` limits which tabs it reads out and sends prompts to; leave it out for all of them.
+
 ## Files
 
 | File | Installs to |
 |---|---|
 | `sidebars/clean.js` | `~/.config/cmux/sidebars/clean.js` |
+| `voice/voice.py`, `voice/ear.swift` | `~/.config/cmux/voice/` (the helper is built on your Mac) |
 | (setting) | `"reorderOnNotification": false` in `~/.config/cmux/cmux.json` |
 | `ghostty/config` | added as a block at the end of `~/.config/ghostty/config`, keeping your existing settings |

@@ -46,6 +46,19 @@ place() { # src dest
 echo "Sidebar"
 place sidebars/clean.js "$HOME/.config/cmux/sidebars/clean.js"
 
+echo "Voice mode"
+# Built here rather than shipped, so there's no unsigned program to download.
+if [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 26 ]; then
+  echo "  skipped: needs macOS 26 or newer"
+elif ! xcode-select -p >/dev/null 2>&1; then
+  echo "  skipped: needs Apple's command line tools. Run: xcode-select --install, then this again."
+elif swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos26.0" voice/ear.swift -o voice/ear 2>/dev/null; then
+  place voice/voice.py "$HOME/.config/cmux/voice/voice.py"
+  place voice/ear "$HOME/.config/cmux/voice/ear"
+else
+  echo "  skipped: the speech helper didn't build. To see why: swiftc voice/ear.swift -o voice/ear"
+fi
+
 echo "Terminal font (SF Mono)"
 FONTS=/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts
 if ls "$FONTS"/SF-Mono-*.otf >/dev/null 2>&1; then

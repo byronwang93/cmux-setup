@@ -1,0 +1,179 @@
+import json, os, sys, unittest
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import voice as v
+
+TITLES = [("robots", "Personal"), ("score keeper", "Personal"), ("kitchen", "Personal"), ("$$$", "Personal"),
+          ("todo", "Personal"), ("web project", "Personal"), ("summer trip packing list", "Personal"),
+          ("v1 docs", "work review"), ("api alerts", "work")]
+
+
+def make_tabs():
+    return [{"id": t, "title": t, "names": [t], "say": v.spoken_name(t), "selected": t == "todo", "group": g,
+             "session": {"surfaceId": "s-" + t, "transcriptPath": "/t/" + t, "sessionId": "id-" + t}} for t, g in TITLES]
+
+
+class FakeCmux:
+    def __init__(self): self.calls, self.items, self.fail = [], [], False
+    def tabs(self): return make_tabs(), [{"id": "g1", "name": "Personal"}, {"id": "g2", "name": "work"}, {"id": "g3", "name": "work review"}]
+    def select(self, t): self.calls.append(("select", t["id"]))
+    def submit(self, t, text):
+        if self.fail: raise v.CmuxError("draft")
+        self.calls.append(("submit", t["id"], text))
+    def new_tab(self, n, g, f): self.calls.append(("new", n, g and g["name"]))
+    def pending(self): return self.items
+    def answer_permission(self, i, ok): self.calls.append(("permission", i, ok))
+
+
+class FakeEar:
+    def __init__(self): self.sent = []
+    def send(self, **c): self.sent.append(c)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.now = 1000.0
+        self.c, self.e = FakeCmux(), FakeEar()
+        self.v = v.Voice(self.c, self.e, dict(v.DEFAULTS), clock=lambda: self.now, log=lambda s: None)
+        self.replies = {}
+        v.tail_lines = lambda path, size=0: self.replies.get(path[3:], [])
+
+    def reply(self, tab, text, uid="u1", stop="end_turn"):
+        self.replies[tab] = [json.dumps({"type": "assistant", "uuid": uid, "message": {"stop_reason": stop, "content": [{"type": "text", "text": text}]}})]
+
+    def finish(self):
+        for s in list(self.v.speaking): self.v.spoke(s)
+
+    def hear(self, text, **k):
+        self.v.heard(text, **k); said = self.v.last_said; self.finish(); return said
+
+
+class Wake(unittest.TestCase):
+    def test_heard_spellings(self):
+        for t, want in [("Hey cmux, read robots", "read robots"), ("Cmux read robots", "read robots"), ("hey see Mark repeat that", "repeat that"),
+                        ("KC Mark repeat that", "repeat that"), ("hey Mark repeat that", "repeat that"), ("AC mark compact this.", "compact this."),
+                        ("CO what needs me", "what needs me"), ("hey see what needs me", "what needs me"), ("hey cmux mark compact this", "compact this"),
+                        ("so anyway hey cmux stop", "stop"), ("hey cmux", "")]:
+            got = v.after_wake(t)
+            self.assertIsNotNone(got, t); self.assertEqual(v.norm(got), v.norm(want), t)
+
+    def test_not_for_us(self):
+        for t in ["hey Mark, how are you?", "I was talking to Mark about the trip", "see you later", "much better", "read the news",
+                  "what time is dinner", "I use cmux for that", "see what I mean", "hey what's up"]:
+            self.assertIsNone(v.after_wake(t), t)
+
+
+class Commands(Base):
+    def test_kinds(self):
+        for t, k in [("repeat that", "repeat"), ("say that again", "repeat"), ("stop", "stop"), ("stop listening", "off"), ("list my tabs", "list"),
+                     ("read my tabs", "list"), ("what needs me", "needs"), ("read robots", "read"), ("what did robots say", "read"), ("what's score keeper doing", "read"),
+                     ("go to kitchen", "go"), ("compact this", "compact"), ("new tab", "new"), ("create a tab called x", "new"), ("skip", "skip"),
+                     ("keep going", "more"), ("tell robots hi", "tell"), ("banana", "unknown")]:
+            self.assertEqual(v.parse(t)[0], k, t)
+
+    def test_read_repeat_more(self):
+        self.reply("robots", "Done.\n\n" + "This is a sentence of words. " * 30 + "\n\nWant me to publish it?")
+        s = self.hear("hey cmux read robots")
+        self.assertTrue(s.startswith("robots. Done.")); self.assertIn("Want me to publish it?", s); self.assertIn("Say more", s)
+        self.assertEqual(self.hear("hey cmux repeat that"), s)
+        self.assertNotEqual(self.hear("more"), s)
+
+    def test_read_ignores_trailing_words(self):
+        self.reply("score keeper", "Fixed it.")
+        for t in ("what did score keeper say", "what's score keeper doing", "read the latest reply from score keeper"):
+            self.assertEqual(self.hear("hey cmux " + t), "score keeper. Fixed it.")
+
+    def test_tell_confirm_send(self):
+        s = self.hear("hey cmux tell score keeper to add a chart for Spares")
+        self.assertEqual(s, "To score keeper: add a chart for Spares. Send it?"); self.assertEqual(self.c.calls, [])
+        self.hear("send"); self.assertEqual(self.c.calls, [("submit", "score keeper", "add a chart for Spares")])
+
+    def test_cancel_change_dictate(self):
+        self.hear("hey cmux tell robots hello"); self.hear("cancel"); self.assertEqual(self.c.calls, [])
+        self.hear("send"); self.assertEqual(self.c.calls, [])
+        self.hear("hey cmux tell robots"); self.hear("add more zombies"); self.hear("change it"); self.hear("add fewer zombies"); self.hear("yes send")
+        self.assertEqual(self.c.calls, [("submit", "robots", "add fewer zombies")])
+
+    def test_chatter_never_sends(self):
+        self.hear("hey cmux tell robots hello"); self.hear("what do you want for dinner"); self.hear("yes I think so")
+        self.assertEqual(self.c.calls, [])
+        self.now += 100; self.v.tick(); self.finish(); self.hear("send"); self.assertEqual(self.c.calls, [])
+
+    def test_no_slash_commands_by_dictation(self):
+        self.hear("hey cmux tell robots /clear"); self.hear("send"); self.assertEqual(self.c.calls, [("submit", "robots", "clear")])
+
+    def test_send_failure_is_said(self):
+        self.c.fail = True; self.hear("hey cmux tell robots hello"); self.assertIn("couldn't send", self.hear("send"))
+
+    def test_go_compact_new(self):
+        self.hear("hey cmux go to kitchen"); self.hear("hey cmux compact this"); self.hear("hey cmux new tab in Personal called recipes")
+        self.hear("hey cmux open a new tab called taxes")
+        self.assertEqual(self.c.calls, [("select", "kitchen"), ("submit", "kitchen", "/compact"), ("new", "recipes", "Personal"), ("new", "taxes", "Personal")])
+
+    def test_names(self):
+        for said, want in [("money", "$$$"), ("summer trip", "summer trip packing list"), ("kit chen", "kitchen"), ("score keepers", "score keeper"), ("to do", "todo")]:
+            found, _ = v.match_tab(said, make_tabs()); self.assertEqual([t["id"] for t in found], [want], said)
+        self.assertIn("couldn't find", self.hear("hey cmux go to bananas"))
+
+    def test_scope(self):
+        self.v.config["groups"] = ["Personal"]
+        self.assertIn("isn't set up", self.hear("hey cmux tell api alerts hello")); self.assertIsNone(self.v.waiting)
+        self.reply("api alerts", "secret"); self.assertNotIn("secret", self.hear("hey cmux read api alerts"))
+
+    def test_needs_wake_word_after_window(self):
+        self.now += 100; self.v.heard("go to kitchen"); self.assertEqual(self.c.calls, [])
+        self.hear("hey cmux go to kitchen"); self.v.heard("compact this"); self.assertEqual(len(self.c.calls), 2)
+
+    def test_chatter_in_window_gets_no_answer(self):
+        self.hear("hey cmux go to kitchen"); n = self.v.n; self.hear("what do you want for dinner"); self.assertEqual(self.v.n, n)
+
+    def test_own_voice_ignored(self):
+        self.hear("hey cmux tell robots hello"); self.v.heard("send it", overlap=True); self.assertEqual(self.c.calls, [])
+
+
+class ByItself(Base):
+    def test_announces_once(self):
+        self.reply("robots", "Old."); self.v.poll(first=True); self.v.poll(); self.assertEqual(self.v.last_said, "")
+        self.reply("robots", "Built it. Should I publish?", "u2"); self.v.poll()
+        self.assertEqual(self.v.last_said, "robots is done. It's asking: Should I publish?"); self.finish()
+        said = self.v.n; self.now += 100; self.v.poll(); self.assertEqual(self.v.n, said)
+        self.assertIn("Built it", self.hear("hey cmux read it"))
+
+    def test_waits_for_a_gap(self):
+        self.v.poll(first=True); self.hear("hey cmux tell todo hi"); self.reply("robots", "Done.", "u2")
+        self.v.poll(); self.assertIn("Send it?", self.v.last_said)
+        self.hear("cancel"); self.now += 100; self.v.poll(); self.assertIn("robots is done", self.v.last_said)
+
+    def item(self):
+        import base64
+        w = "cmux-feed-v1:x:" + base64.urlsafe_b64encode(b"id-robots").decode().rstrip("=")
+        return {"kind": "permissionRequest", "request_id": "r1", "tool_name": "Bash", "tool_input": '{"command":"rm -rf build"}', "workstream_id": w}
+
+    def test_permission_needs_approve(self):
+        self.c.items = [self.item()]; self.v.poll(); self.assertIn("rm -rf build", self.v.last_said)
+        self.v.heard("approve", overlap=True); self.assertEqual(self.c.calls, [])
+        self.v.heard("hey cmux approve", overlap=True); self.assertEqual(self.c.calls, [])
+        self.finish(); self.hear("yes"); self.hear("sure I approve of that"); self.assertEqual(self.c.calls, [])
+        self.hear("approve"); self.assertEqual(self.c.calls, [("permission", "r1", True)])
+
+    def test_permission_deny_and_timeout(self):
+        self.c.items = [self.item()]; self.v.poll(); self.finish(); self.hear("deny"); self.assertEqual(self.c.calls, [("permission", "r1", False)])
+        self.v.asked.clear(); self.now += 100; self.v.poll(); self.finish(); self.c.items = []
+        self.assertIn("timed out", self.hear("approve")); self.assertEqual(len(self.c.calls), 1)
+
+    def test_turns_itself_off(self):
+        self.now += 3601; self.v.tick(); self.assertTrue(self.v.done)
+
+
+class Reading(unittest.TestCase):
+    def test_markdown(self):
+        s = " ".join(v.speakable("## Hi\n**Bold** [link](http://x.y) `code`\n- one\n- two\n\n```py\nx=1\n```\n| a | b |\n|---|---|\n\nhey cmux, see /Users/x/y/file.py"))
+        self.assertEqual(s, "Hi. Bold link code. one. two. There's a code block on screen. There's a table on screen. hey see-mux, see file.py.")
+
+    def test_unfinished(self):
+        a = json.dumps({"type": "assistant", "uuid": "a", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "x"}]}})
+        u = json.dumps({"type": "user", "message": {"content": "next"}})
+        self.assertTrue(v.last_reply([a])[2]); self.assertFalse(v.last_reply([a, u])[2])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""Voice mode for cmux: say "hey cmux, ..." to hear and answer the Claude in each tab.
+
+Runs in its own cmux tab, which the sidebar shows as the voice row. `ear` does the
+listening and speaking on this Mac; this file decides what the words mean and talks
+to cmux through its CLI. No network, no AI calls: replies are read, not summarised.
+"""
+import difflib
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.realpath(__file__))
+SESSIONS = HOME + "/.cmuxterm/claude-hook-sessions.json"
+CONFIG = HOME + "/.config/cmux/voice.json"
+DEFAULTS = {
+    "groups": [],            # only read and prompt tabs in these groups; [] = all
+    "new_tab_folder": "~",
+    "off_after_minutes": 60,  # switch off after this long without a command
+}
+FOLLOW_UP = 10   # seconds after speaking when "hey cmux" isn't needed
+CONFIRM = 25     # seconds to answer "Send it?"
+CHUNK = 70       # words of a reply read before stopping for "more"
+
+
+# --- words ---------------------------------------------------------------------------
+
+def tokens(text):
+    """[(normalised word, start, end)] so a command keeps the original text it came from."""
+    return [(m.group().lower().replace("’", "'"), m.start(), m.end())
+            for m in re.finditer(r"[A-Za-z0-9'’$]+", text)]
+
+
+def norm(text):
+    return " ".join(t[0] for t in tokens(text))
+
+
+# What the recogniser writes for "hey cmux". The loose spellings are ordinary words
+# ("see Mark"), so they only count right after a "hey"-like word, at the start.
+CMUX = r"(?:cmux|c mux|see mux|sea mux|cmucks|cmax|cmox|seamux|seemux)"
+LOOSE = r"(?:(?:c|see|sea|si|seam) ?(?:marks?|mucks?|max|mocks?|mox|mugs?|much|mix|mark's))"
+WAKE = re.compile(
+    r"^(?:(?:um|uh|okay|ok|so|yeah) )?(?:"
+    r"(?:hey|hay|hi|he|a|okay|ok) (?:%s|%s)|(?:kc|jc|casey|k c|j c) (?:marks?|mox|mux|max|mucks?)|%s)(?= |$)"
+    % (CMUX, LOOSE, CMUX))
+# Further off still ("hey Mark, read roblox"): only believed when a command follows.
+NEAR = re.compile(r"^(?:(?:hey|hay) %s|(?:a c|ac|co|jc|kc)(?: %s)?)(?= )" % ((r"(?:marks?|mocks?|max|mucks?|mux|co|c|see)",) * 2))
+WAKE_LATER = re.compile(r"(?:^| )(?:hey|hay) %s(?= |$)" % CMUX)
+
+
+def after_wake(text):
+    """The part of `text` after "hey cmux", or None when it isn't there."""
+    n = norm(text)
+    later = list(WAKE_LATER.finditer(n))
+    m = later[-1] if later else WAKE.search(n)
+    toks = tokens(text)
+    if not m:
+        m = NEAR.search(n)
+        if not m or parse(text[toks[len(n[:m.end()].split())][1]:])[0] in ("unknown", "wake"):
+            return None
+    used = len(n[:m.end()].split())
+    # "hey cmux mark compact this": the end of "cmux" heard twice.
+    if used < len(toks) - 1 and toks[used][0] in ("mark", "marks", "mux", "mucks") and parse(text[toks[used][1]:])[0] == "unknown":
+        used += 1
+    return text[toks[used][1]:] if used < len(toks) else ""
+
+
+# --- commands ------------------------------------------------------------------------
+
+SIMPLE = [
+    ("off", r"(?:please )?(?:stop listening|turn off|switch off|voice (?:mode )?off|go to sleep|goodbye)"),
+    ("stop", r"(?:please )?(?:stop|quiet|be quiet|shush|shut up|hush|pause|enough|never ?mind)(?: (?:talking|reading|that|it))?"),
+    ("repeat", r"(?:please )?(?:repeat|say)(?: (?:that|it))?(?: (?:again|please))?|what was that|what did you say|pardon"),
+    ("skip", r"skip(?: (?:this|that|it))?(?: one)?|next(?: one)?"),
+    ("more", r"(?:read |tell me |hear )?more|keep going|continue|go on|carry on|keep reading"),
+    ("needs", r"(?:what|who|which (?:ones?|tabs?))(?:'s| is)? (?:needs?|waiting (?:for|on)|wants) me|what(?:'s| is) (?:new|waiting|finished|done)|any(?:thing)? new|any updates?"),
+    ("list", r"(?:list|read|what are|show me|hear|tell me)(?: (?:all|out))?(?: (?:my|the|all))*(?: open)? (?:tabs?|projects|chats)(?: list| directory)?|(?:tab|project) (?:list|directory)|what tabs (?:are open|do i have)(?: open)?"),
+    ("where", r"where am i|(?:which|what) tab (?:is this|am i (?:in|on))"),
+    ("help", r"help|what can (?:i|you) (?:say|do)"),
+]
+SIMPLE = [(k, re.compile(r"(?:%s)$" % p)) for k, p in SIMPLE]
+HERE_WORDS = r"(?:this|it|that|here|this (?:one|tab|chat)|the (?:chat|tab))"
+
+YES = re.compile(r"(?:(?:yes|yeah|yep|ok|okay|sure|please) )*(?:send|send it|send that|yes|yeah|yep|go ahead|do it|sure)(?: please)?$")
+NO = re.compile(r"(?:no|nope|cancel|cancel (?:it|that)|don't send(?: it| that)?|never ?mind|stop|forget it|scrap (?:it|that)|discard(?: it| that)?)$")
+REDO = re.compile(r"(?:no )?(?:change|change it|change that|redo|redo it|start over|try again|again|edit|edit it)$")
+# Approving a permission takes the word itself, alone. "Yes" isn't enough.
+APPROVE = re.compile(r"(?:approve|approved|approve it|approve that|yes approve|i approve)$")
+DENY = re.compile(r"(?:deny|denied|deny it|deny that|no|nope|reject|reject it|don't|cancel)$")
+
+
+def parse(text):
+    """Turn what was said (without the wake word) into (verb, rest of the original text)."""
+    toks = tokens(text)
+    n = " ".join(t[0] for t in toks)
+    if not n:
+        return ("wake", "")
+    for kind, rx in SIMPLE:
+        if rx.match(n):
+            return (kind, "")
+
+    def rest(pattern):
+        m = re.match(r"(?:(?:can|could) you )?(?:please )?" + pattern + r"(?: |$)", n)
+        if not m:
+            return None
+        used = len(n[:m.end()].split())
+        return text[toks[used][1]:].strip() if used < len(toks) else ""
+
+    for kind, pattern in [
+        ("new", r"(?:(?:create|make|open|start|add) )?(?:a |another )?new (?:tab|chat|project|session)"),
+        ("new", r"(?:create|make|open|start|add) (?:a |another )(?:tab|chat|project|session)"),
+        ("compact", r"compact"),
+        ("go", r"(?:go|switch|jump|move|change|take me)(?: over| back)? to"),
+        ("go", r"open"),
+        ("tell", r"(?:tell|ask|prompt|message)"),
+        ("reply", r"(?:reply|respond|answer|say|send)(?: with)?"),
+        ("read", r"(?:read|hear|play|check|check on)(?: me)?(?: the)?(?: (?:latest|last|reply|response|message|answer))*(?: (?:from|in|of|to))?"),
+        ("read", r"what(?:'s| is| did| does| has| are)?(?: up with| happening (?:in|with)| going on (?:in|with)| the (?:status|latest) (?:of|in|on|from|with))?"),
+        ("read", r"(?:how's|how is|status of|status on|status)"),
+    ]:
+        r = rest(pattern)
+        if r is not None:
+            return (kind, r)
+    return ("unknown", text)
+
+
+def spoken_name(title):
+    s = title.replace("$$$", "money").replace("$", " dollar ").replace("&", " and ")
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s'.-]", " ", s)).strip() or "untitled"
+
+
+def match_tab(text, tabs, whole=False):
+    """Match the tab named at the start of `text`. Returns (tabs that fit, rest of text).
+
+    `whole`: the name is all that's expected, so filler after it is ignored.
+    """
+    toks = tokens(text)
+    words = [t[0] for t in toks]
+    lead = 0
+    while lead < len(words) and words[lead] in ("the", "my"):
+        lead += 1
+    m = re.match(HERE_WORDS + r"(?: |$)", " ".join(words))
+    best = []
+    for tab in tabs:
+        for rank, name in enumerate(tab["names"]):
+            nw = norm(spoken_name(name)).split()
+            if not nw:
+                continue
+            for size in {len(nw), len(nw) - 1, len(nw) + 1}:
+                part = words[lead:lead + size]
+                if size < 1 or len(part) < size:
+                    continue
+                a, b = "".join(part), "".join(nw)
+                score = difflib.SequenceMatcher(None, a, b).ratio()
+                if score >= (0.78 if len(b) > 4 else 0.9):
+                    best.append((score - rank * 0.05, size, tab))
+            # A distinctive start of a long title: "summer trip" for "summer trip packing list".
+            for size in range(min(len(nw) - 1, 4), 0, -1):
+                part = words[lead:lead + size]
+                if part == nw[:size] and len("".join(part)) >= 4:
+                    best.append((0.77 - rank * 0.05 + size * 0.001, size, tab))
+                    break
+    if not best:
+        if m:
+            used = len(m.group().split())
+            return "here", (text[toks[used][1]:] if used < len(toks) else "")
+        return [], text
+    top = max(b[0] for b in best)
+    size = max(b[1] for b in best if b[0] == top)
+    found = []
+    for score, _, tab in best:
+        if score >= top - 0.01 and tab not in found:
+            found.append(tab)
+    used = lead + size
+    return found, ("" if whole else text[toks[used][1]:] if used < len(toks) else "")
+
+
+def new_tab_details(text, groups):
+    """"in Personal Projects called recipes" -> (group or None, name)."""
+    m = re.search(r"\b(?:called|named|titled)\s+(.+)$", text, re.I)
+    name = m.group(1).strip(" .,") if m else ""
+    before = text[:m.start()] if m else text
+    m = re.search(r"\b(?:in|under|to)\s+(.+)$", before, re.I) or (
+        re.search(r"\s+(?:in|under)\s+(.+)$", name, re.I) if name else None)
+    group = None
+    if m:
+        found, _ = match_tab(m.group(1), [{"names": [g["name"]], "group": g} for g in groups], whole=True)
+        if found and found != "here":
+            group = found[0]["group"]
+            if m.string is name:
+                name = name[:m.start()].strip()
+    return group, name
+
+
+# --- turning a reply into something worth hearing --------------------------------------
+
+def speakable(md):
+    """Paragraphs of a markdown reply as plain sentences."""
+    md = re.sub(r"```.*?(?:```|\Z)", "\n\nThere's a code block on screen.\n\n", md, flags=re.S)
+    out, table = [], False
+    for line in md.split("\n"):
+        s = line.strip()
+        if s.startswith("|"):
+            if not table:
+                out.append("There's a table on screen.")
+            table = True
+            continue
+        table = False
+        if not s:
+            out.append("")
+            continue
+        if re.fullmatch(r"[-*_=]{3,}", s):
+            continue
+        s = re.sub(r"^#+\s*|^>\s*", "", s)
+        s = re.sub(r"^[-*+]\s+(\[[ xX]\]\s*)?", "", s)
+        s = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", s)
+        s = re.sub(r"https?://\S+", "a link", s)
+        s = re.sub(r"[*_]{1,3}(\S(?:.*?\S)?)[*_]{1,3}", r"\1", s)
+        s = re.sub(r"(?:~?/)?(?:[\w.@-]+/)+([\w.@-]+)", r"\1", s)  # long paths: just the file
+        s = s.replace("`", "").replace("→", " to ")
+        s = re.sub(r"\bcmux\b", "see-mux", s, flags=re.I)  # never says our own wake word
+        s = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]", "", s).strip()
+        if s:
+            out.append(s if re.search(r"[.!?:;,]$", s) else s + ".")
+    paras = [" ".join(p.split("\n")) for p in re.split(r"\n{2,}", "\n".join(out)) if p.strip()]
+    return [re.sub(r"\s+", " ", p).strip() for p in paras]
+
+
+def chunks(paras, size=CHUNK):
+    """Split into pieces of about `size` words, on sentence ends."""
+    out, cur = [], []
+    for s in [s for p in paras for s in re.split(r"(?<=[.!?])\s+", p)]:
+        if cur and sum(len(c.split()) for c in cur) + len(s.split()) > size:
+            out.append(" ".join(cur))
+            cur = []
+        cur.append(s)
+    return out + ([" ".join(cur)] if cur else [])
+
+
+def closing_question(paras):
+    for p in reversed(paras[-2:]):
+        qs = [s for s in re.split(r"(?<=[.!?])\s+", p) if s.endswith("?")]
+        if qs:
+            return qs[-1]
+    return ""
+
+
+def last_reply(lines):
+    """(uuid, text, finished) of Claude's newest written message in a transcript."""
+    seen_later_user = False
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("isSidechain") or d.get("type") not in ("assistant", "user"):
+            continue
+        content = d.get("message", {}).get("content")
+        if d["type"] == "user":
+            if not d.get("isMeta"):
+                seen_later_user = True
+            continue
+        if not isinstance(content, list):
+            continue
+        text = "\n\n".join(b["text"] for b in content if b.get("type") == "text" and b.get("text"))
+        if text.strip():
+            done = d["message"].get("stop_reason") == "end_turn" and not seen_later_user
+            return d.get("uuid"), text, done
+    return None
+
+
+def tail_lines(path, size=600_000):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            start = max(0, f.tell() - size)
+            f.seek(start)
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return data.split("\n")[1 if start else 0:]
+
+
+# --- cmux ----------------------------------------------------------------------------
+
+class CmuxError(Exception):
+    pass
+
+
+class Cmux:
+    def __init__(self):
+        self.bin = os.environ.get("CMUX_BUNDLED_CLI_PATH") or "/Applications/cmux.app/Contents/Resources/bin/cmux"
+        self.env = dict(os.environ, CMUX_QUIET="1")
+        self.me = os.environ.get("CMUX_WORKSPACE_ID", "")
+
+    def run(self, *args):
+        try:
+            r = subprocess.run([self.bin, *args], capture_output=True, text=True, timeout=15, env=self.env)
+        except subprocess.TimeoutExpired:
+            raise CmuxError("cmux didn't answer")
+        if r.returncode:
+            raise CmuxError((r.stderr or r.stdout).strip())
+        return r.stdout
+
+    def rpc(self, method, **params):
+        return json.loads(self.run("rpc", method, json.dumps(params)) or "{}")
+
+    def tabs(self):
+        """Workspaces in sidebar order, each with its group and its Claude session."""
+        spaces = self.rpc("workspace.list")["workspaces"]
+        groups = self.rpc("workspace.group.list")["groups"]
+        group_of = {m: g for g in groups for m in g["member_workspace_ids"]}
+        try:
+            with open(SESSIONS) as f:
+                sessions = json.load(f)["sessions"].values()
+        except (OSError, ValueError, KeyError):
+            sessions = []
+        newest = {}
+        for s in sessions:
+            w = s.get("workspaceId")
+            if w and s.get("transcriptPath") and s.get("hookEventName") != "SessionEnd" and (
+                    w not in newest or s.get("updatedAt", 0) > newest[w].get("updatedAt", 0)):
+                newest[w] = s
+        tabs = []
+        for w in spaces:
+            if w["id"] == self.me or w["title"] == "Voice mode":
+                continue
+            g = group_of.get(w["id"])
+            tabs.append({"id": w["id"], "title": w["title"], "names": [w["title"]],
+                         "say": spoken_name(w["title"]), "selected": w.get("selected"),
+                         "group": g["name"] if g else "", "session": newest.get(w["id"])})
+        return tabs, groups
+
+    def select(self, tab):
+        self.rpc("workspace.select", workspace_id=tab["id"])
+
+    def submit(self, tab, text):
+        s = tab.get("session")
+        if not s or not s.get("surfaceId"):
+            raise CmuxError("no claude")
+        self.run("paste", "--workspace", tab["id"], "--surface", s["surfaceId"], "--submit", "--", text)
+
+    def new_tab(self, name, group, folder):
+        args = ["new-workspace", "--name", name or "New chat", "--cwd", os.path.expanduser(folder),
+                "--command", "claude", "--focus", "true"]
+        self.run(*args, *(["--group", group["id"], "--group-placement", "end"] if group else []))
+
+    def pending(self):
+        return self.rpc("feed.list", pending_only=True).get("items", [])
+
+    def answer_permission(self, request_id, approve):
+        self.rpc("feed.permission.reply", request_id=request_id, mode="once" if approve else "deny")
+
+    def status(self, state, text):
+        # The sidebar reads this from our own tab: voice|state|when|text.
+        label = "voice|%s|%d|%s" % (state, time.time(), text.replace("|", " ")[:80])
+        self.run("set-progress", "0.5", "--label", label, "--workspace", self.me)
+
+    def close_me(self):
+        self.run("close-workspace", "--workspace", self.me, "--force")
+
+
+class Ear:
+    def __init__(self, events, extra=()):
+        self.p = subprocess.Popen([HERE + "/ear", *extra], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        threading.Thread(target=self._read, args=(events,), daemon=True).start()
+
+    def _read(self, events):
+        for line in self.p.stdout:
+            try:
+                events.put(json.loads(line))
+            except ValueError:
+                pass
+        events.put({"event": "gone"})
+
+    def send(self, **cmd):
+        try:
+            self.p.stdin.write(json.dumps(cmd) + "\n")
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+
+# --- the conversation ------------------------------------------------------------------
+
+class Voice:
+    """Holds what's going on: what's being said, what's waiting for an answer."""
+
+    def __init__(self, cmux, ear, config, clock=time.time, log=print):
+        self.cmux, self.ear, self.config, self.clock, self.log = cmux, ear, config, clock, log
+        self.n = 0
+        self.speaking = set()      # ids handed to the ear and not finished
+        self.last_said = ""
+        self.more = []             # rest of the reply being read
+        self.open_until = 0.0      # until then "hey cmux" isn't needed
+        self.waiting = None        # ("send", tab, text) | ("dictate", tab) | ("permission", item, tab)
+        self.current = None        # id of the tab last talked about
+        self.seen = {}             # tab id -> uuid of the last reply we know of
+        self.unheard = []          # tab ids with a finished reply not read yet
+        self.asked = set()         # permission request ids already read out
+        self.last_command = clock()
+        self.done = False
+        self.state = None
+        self.heard_text = ""
+        self.slow = None
+        self.quiet = False         # no wake word: don't complain about what we can't match
+
+    # speaking
+
+    def say(self, text, listen=FOLLOW_UP):
+        self.n += 1
+        self.speaking.add(str(self.n))
+        self.last_said = text
+        self.listen_for = listen
+        self.log("  voice: " + text)
+        self.ear.send(cmd="say", id=str(self.n), text=text)
+
+    def hush(self):
+        self.ear.send(cmd="hush")
+
+    def spoke(self, sid):
+        self.speaking.discard(sid)
+        if not self.speaking:
+            self.open_until = self.clock() + self.listen_for
+            if self.waiting:
+                self.ear.send(cmd="sound", name="Tink")
+
+    # which tabs
+
+    def tabs(self):
+        tabs, self.groups = self.cmux.tabs()
+        return tabs
+
+    def in_scope(self, tab):
+        allowed = [g.lower() for g in self.config["groups"]]
+        return not allowed or tab["group"].lower() in allowed
+
+    def here(self, tabs):
+        return (next((t for t in tabs if t["id"] == self.current), None)
+                or next((t for t in tabs if t["selected"]), None))
+
+    def pick(self, text, whole=False):
+        """(tab, rest), speaking up when there's no single match."""
+        tabs = self.tabs()
+        if not text.strip():
+            tab, rest = self.here(tabs), ""
+        else:
+            found, rest = match_tab(text, tabs, whole)
+            if found == "here":
+                tab = self.here(tabs)
+            elif len(found) > 1:
+                self.say("I found more than one: " + ", or ".join(t["say"] for t in found[:4]) + ". Which one?")
+                return None, rest
+            elif not found:
+                if self.quiet:
+                    return None, rest
+                self.say("I couldn't find a tab for %s." % " ".join(text.split()[:5]))
+                return None, rest
+            else:
+                tab = found[0]
+        if not tab:
+            self.say("I'm not sure which tab you mean.")
+        return tab, rest
+
+    def allowed(self, tab):
+        if self.in_scope(tab):
+            return True
+        self.say("%s is in %s, which voice mode isn't set up to use." % (tab["say"], tab["group"] or "no group"))
+        return False
+
+    # hearing
+
+    def partial(self, text):
+        """Give someone dictating a prompt longer to think than someone giving a command."""
+        slow = bool(self.waiting and self.waiting[0] == "dictate") or bool(
+            re.search(r"\b(?:tell|ask|reply|prompt|message|respond)\b", norm(text)))
+        if slow != self.slow:
+            self.slow = slow
+            self.ear.send(cmd="pause", seconds=2.2 if slow else 1.1)
+
+    def heard(self, text, overlap=False):
+        command = after_wake(text)
+        if overlap:
+            # Something said over our own voice: could be our own voice, coming back
+            # through the speakers. Only "hey cmux" counts.
+            if command is None:
+                return
+            if parse(command)[0] == "unknown" and not self.waiting:
+                return
+        elif command is None:
+            if self.clock() > self.open_until:
+                return
+            command = text
+        self.log("  you:   " + text)
+        self.heard_text = text
+        self.last_command = self.clock()
+        self.partial("")
+        if self.speaking:
+            self.hush()
+        try:
+            self.act(command, woke=after_wake(text) is not None, overlap=overlap)
+        except CmuxError as e:
+            self.log("  cmux: %s" % e)
+            self.say("cmux couldn't do that.".replace("cmux", "See-mux"))
+
+    def act(self, text, woke, overlap):
+        n = norm(text)
+        self.quiet = not woke
+        if self.waiting and self.answer(self.waiting, text, n, woke, overlap):
+            return
+        kind, rest = parse(text)
+        if kind == "unknown":
+            # Without the wake word this is probably someone else talking.
+            if woke:
+                self.say("Sorry, I didn't get that. Say help to hear what I can do.")
+            return
+        if kind not in ("repeat", "stop", "more", "wake"):
+            self.waiting = None
+        getattr(self, "do_" + kind)(rest)
+
+    def answer(self, waiting, text, n, woke, overlap):
+        """Handle a reply to our question. False = it was a new command instead."""
+        kind = waiting[0]
+        if kind == "send":
+            if YES.match(n):
+                self.waiting = None
+                self.deliver(waiting[1], waiting[2])
+            elif NO.match(n):
+                self.waiting = None
+                self.say("Okay, not sent.")
+            elif REDO.match(n):
+                self.waiting = ("dictate", waiting[1])
+                self.say("Go ahead.", CONFIRM)
+            else:
+                return self.unclear(n, woke, "Say send, change it, or cancel.")
+            return True
+        if kind == "dictate":
+            if woke and parse(text)[0] not in ("unknown", "wake"):
+                return False
+            if NO.match(n):
+                self.waiting = None
+                self.say("Okay, cancelled.")
+            elif n:
+                self.confirm(waiting[1], text)
+            return True
+        if kind == "permission":
+            item, tab = waiting[1], waiting[2]
+            if APPROVE.match(n) and not overlap:
+                self.waiting = None
+                self.permission_reply(item, tab, True)
+            elif DENY.match(n):
+                self.waiting = None
+                self.permission_reply(item, tab, False)
+            else:
+                return self.unclear(n, woke, "Say approve or deny.")
+            return True
+        return False
+
+    def unclear(self, n, woke, hint):
+        if parse(n)[0] != "unknown":
+            return False
+        if woke:
+            self.say(hint, CONFIRM)
+        return True
+
+    # commands
+
+    def do_wake(self, _):
+        self.say("Yes?")
+
+    def do_off(self, _):
+        self.say("Voice mode off.")
+        self.done = True
+
+    def do_stop(self, _):
+        self.more = []
+        self.waiting = None
+        self.open_until = self.clock() + FOLLOW_UP
+
+    def do_skip(self, _):
+        self.more = []
+        if self.unheard:
+            self.do_needs("", read=True)
+        else:
+            self.say("Nothing else is waiting.")
+
+    def do_repeat(self, _):
+        self.say(self.last_said or "I haven't said anything yet.", CONFIRM if self.waiting else FOLLOW_UP)
+
+    def do_more(self, _):
+        if self.more:
+            self.read_on()
+        else:
+            self.say("That was all of it.")
+
+    def do_help(self, _):
+        self.say("You can say: read, and a tab's name. Tell, a tab's name, and your prompt. "
+                 "Go to a tab. Compact this. New tab called, and a name. List my tabs. What needs me. "
+                 "Repeat that. Stop. Or, stop listening.")
+
+    def do_where(self, _):
+        t = self.here(self.tabs())
+        self.say("You're in %s." % t["say"] if t else "No tab is selected.")
+
+    def do_list(self, _):
+        by_group = {}
+        for t in self.tabs():
+            by_group.setdefault(t["group"] or "No group", []).append(t["say"])
+        self.say(" ".join("%s: %s." % (spoken_name(g), ", ".join(ts)) for g, ts in by_group.items()) or "No tabs are open.")
+
+    def do_needs(self, _, read=False):
+        tabs = {t["id"]: t for t in self.tabs()}
+        self.unheard = [i for i in self.unheard if i in tabs]
+        if not self.unheard:
+            self.say("Nothing is waiting for you.")
+        elif read:
+            self.read(tabs[self.unheard[0]])
+        else:
+            names = [tabs[i]["say"] for i in self.unheard]
+            self.say("%s finished. Say read, and a name." % (" and ".join([", ".join(names[:-1]), names[-1]]) if len(names) > 1 else names[0]))
+
+    def do_go(self, rest):
+        tab, _ = self.pick(rest, whole=True)
+        if tab:
+            self.cmux.select(tab)
+            self.current = tab["id"]
+            self.say(tab["say"] + ".")
+
+    def do_read(self, rest):
+        if not rest.strip() and self.unheard and not self.current:
+            return self.do_needs("", read=True)
+        tab, _ = self.pick(rest, whole=True)
+        if tab and self.allowed(tab):
+            self.read(tab)
+
+    def read(self, tab):
+        self.current = tab["id"]
+        if tab["id"] in self.unheard:
+            self.unheard.remove(tab["id"])
+        got = None
+        if tab["session"]:
+            path = tab["session"]["transcriptPath"]
+            # A long run of tool output can push the last reply far back.
+            got = last_reply(tail_lines(path)) or last_reply(tail_lines(path, 20_000_000))
+        if not got:
+            return self.say("There's nothing from Claude in %s yet." % tab["say"])
+        paras = speakable(got[1])
+        self.more = chunks(paras)
+        self.question = closing_question(paras)
+        lead = tab["say"] + (". " if got[2] else ", still working. ")
+        self.read_on(lead)
+
+    def read_on(self, lead=""):
+        part = self.more.pop(0) if self.more else ""
+        if self.more:
+            q = self.question if self.question and self.question not in part else ""
+            part += (" It ends by asking: " + q if q else "") + " Say more to keep going."
+        self.say(lead + part)
+
+    def do_tell(self, rest):
+        tab, prompt = self.pick(rest)
+        if tab and self.allowed(tab):
+            self.current = tab["id"]
+            self.confirm(tab, re.sub(r"^\s*(?:to|that|say)\s+", "", prompt, flags=re.I))
+
+    def do_reply(self, rest):
+        tab = self.here(self.tabs())
+        if tab and self.allowed(tab):
+            self.confirm(tab, rest)
+
+    def confirm(self, tab, prompt):
+        # A leading / ! or # would run a command instead of being a message.
+        prompt = prompt.strip().lstrip("/!#").strip(" ,")
+        if not prompt:
+            self.waiting = ("dictate", tab)
+            return self.say("What should I tell %s?" % tab["say"], CONFIRM)
+        if not tab["session"]:
+            return self.say("Claude isn't running in %s." % tab["say"])
+        self.waiting = ("send", tab, prompt)
+        self.say("To %s: %s. Send it?" % (tab["say"], prompt.rstrip(".")), CONFIRM)
+
+    def deliver(self, tab, text, ok="Sent."):
+        try:
+            self.cmux.submit(tab, text)
+        except CmuxError as e:
+            self.log("  cmux: %s" % e)
+            return self.say("I couldn't send it. %s has a half-typed message or a question open on screen, "
+                            "or Claude isn't running there." % tab["say"])
+        if tab["id"] in self.unheard:
+            self.unheard.remove(tab["id"])
+        self.say(ok)
+
+    def do_compact(self, rest):
+        tab, _ = self.pick(rest, whole=True)
+        if tab and self.allowed(tab):
+            self.current = tab["id"]
+            self.deliver(tab, "/compact", "Compacting %s." % tab["say"])
+
+    def do_new(self, rest):
+        tabs = self.tabs()
+        group, name = new_tab_details(rest, self.groups)
+        if not group:
+            h = self.here(tabs)
+            group = next((g for g in self.groups if h and g["name"] == h["group"]), None)
+        self.cmux.new_tab(name, group, self.config["new_tab_folder"])
+        self.current = None  # the new tab is selected, so "tell it" means the new one
+        self.say("Opened %s%s." % (name or "a new chat", " in " + spoken_name(group["name"]) if group else ""))
+
+    # things that happen by themselves
+
+    def permission_reply(self, item, tab, approve):
+        if item["request_id"] not in [i.get("request_id") for i in self.cmux.pending()]:
+            return self.say("That request has timed out. It's waiting on screen in %s." % tab["say"])
+        self.cmux.answer_permission(item["request_id"], approve)
+        self.say("Approved." if approve else "Denied.")
+
+    def busy(self):
+        return bool(self.speaking or self.waiting or self.clock() < self.open_until)
+
+    def poll(self, first=False):
+        """Announce finished replies and permission requests, one at a time, never mid-conversation."""
+        tabs = [t for t in self.tabs() if self.in_scope(t) and t["session"]]
+        for t in tabs:
+            got = last_reply(tail_lines(t["session"]["transcriptPath"], 200_000))
+            if not got or not got[2] or self.seen.get(t["id"]) == got[0]:
+                continue
+            self.seen[t["id"]] = got[0]
+            if not first and t["id"] not in self.unheard:
+                self.unheard.append(t["id"])
+                self.announce = getattr(self, "announce", []) + [(t, closing_question(speakable(got[1])))]
+        if first or self.busy():
+            return
+        by_surface = {t["session"].get("sessionId"): t for t in tabs}
+        for item in self.cmux.pending():
+            rid = item.get("request_id")
+            if item.get("kind") != "permissionRequest" or not rid or rid in self.asked:
+                continue
+            tab = next((t for sid, t in by_surface.items() if sid and session_of(item) == sid), None)
+            if not tab:
+                continue
+            self.asked.add(rid)
+            self.current = tab["id"]
+            self.waiting = ("permission", item, tab)
+            self.say("%s needs permission. %s Say approve or deny." % (tab["say"], describe(item)), CONFIRM)
+            return
+        fresh = [(t, q) for t, q in getattr(self, "announce", []) if t["id"] in self.unheard]
+        self.announce = []
+        if len(fresh) == 1:
+            t, q = fresh[0]
+            self.current = t["id"]
+            self.say("%s is done. %s" % (t["say"], "It's asking: " + q if q else "Say read it to hear the reply."))
+        elif fresh:
+            self.say("%s are done." % " and ".join(t["say"] for t, _ in fresh))
+
+    def tick(self):
+        now = self.clock()
+        if self.waiting and not self.speaking and now > self.open_until:
+            kind = self.waiting[0]
+            self.waiting = None
+            self.log("  (no answer, dropped the %s)" % kind)
+            if kind in ("send", "dictate"):
+                self.say("No answer, so I didn't send it.", 0)
+        if now - self.last_command > self.config["off_after_minutes"] * 60 and not self.done:
+            self.do_off("")
+
+    def show(self):
+        state = "speaking" if self.speaking else "asking" if self.waiting else (
+            "open" if self.clock() < self.open_until else "listening")
+        return state, self.last_said if state in ("speaking", "asking") else self.heard_text
+
+
+def session_of(item):
+    """The Claude session id inside a feed item's workstream id."""
+    import base64
+    tail = (item.get("workstream_id") or "").split(":")[-1]
+    try:
+        return base64.urlsafe_b64decode(tail + "=" * (-len(tail) % 4)).decode()
+    except ValueError:
+        return tail
+
+
+def describe(item):
+    """What a permission request would do, in full: it has to be approvable by ear."""
+    tool = item.get("tool_name") or "a tool"
+    try:
+        data = json.loads(item.get("tool_input") or "{}")
+    except ValueError:
+        data = {}
+    if data.get("command"):
+        return "It wants to run this command: %s." % data["command"]
+    if data.get("file_path"):
+        return "It wants to use %s on %s." % (tool, os.path.basename(data["file_path"]))
+    detail = ", ".join("%s: %s" % kv for kv in data.items())
+    return "It wants to use %s%s." % (spoken_name(tool.replace("__", " ").replace("_", " ")), " with " + detail if detail else "")
+
+
+def main():
+    config = dict(DEFAULTS)
+    try:
+        with open(CONFIG) as f:
+            config.update(json.load(f))
+    except OSError:
+        pass
+    except ValueError as e:
+        print("Ignoring %s: %s" % (CONFIG, e))
+    events, cmux = queue.Queue(), Cmux()
+    print("Voice mode. Say \"hey cmux, help\". Closing this tab turns it off.\n", flush=True)
+    ear = Ear(events, os.environ.get("CMUX_VOICE_EAR", "").split())  # tests: --file clip.wav --mute
+    v = Voice(cmux, ear, config, log=lambda s: print(time.strftime("%H:%M:%S") + s, flush=True))
+    shown, shown_at, polled = None, 0, 0
+    ready, end_by = False, None
+    cmux.status("starting", "")
+    while True:
+        try:
+            e = events.get(timeout=0.25)
+        except queue.Empty:
+            e = {}
+        kind = e.get("event")
+        if kind == "ready":
+            names = [spoken_name(t["title"]) for t in v.tabs()] + [g["name"] for g in v.groups]
+            ear.send(cmd="words", list=["hey cmux", "cmux", "compact"] + names)
+            v.poll(first=True)
+            ready = True
+            v.say("Voice mode on.")
+        elif kind == "partial":
+            v.partial(e["text"])
+        elif kind == "heard":
+            v.heard(e["text"], e.get("overlap", False))
+        elif kind == "spoke":
+            v.spoke(e["id"])
+        elif kind == "status":
+            print("  " + e["message"], flush=True)
+        elif kind in ("error", "gone"):
+            message = e.get("message", "the speech helper stopped")
+            print("\n" + message, flush=True)
+            cmux.status("error", message)
+            subprocess.run(["say", "Voice mode stopped. " + message])
+            return 1
+        now = time.time()
+        if ready:
+            try:
+                v.tick()
+                if now - polled > 3 and not v.done:
+                    polled = now
+                    v.poll()
+                state = v.show()
+                if state != shown or now - shown_at > 5:
+                    shown, shown_at = state, now
+                    cmux.status(*state)
+            except (CmuxError, ValueError, KeyError) as x:
+                print("  problem: %r" % x, flush=True)
+                shown_at = now
+        if v.done:
+            end_by = end_by or now + 4
+            if not v.speaking or now > end_by:
+                cmux.close_me()
+                return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -15,6 +15,69 @@
 // Install:  cp Examples/CustomSidebars/workspaces.js ~/.config/cmux/sidebars/
 // Open:     cmux sidebar open workspaces
 
+// --- voice mode ----------------------------------------------------------------
+// Voice mode (voice/voice.py) runs in its own tab, because cmux only takes commands
+// from programs in its tabs. That tab is kept out of the list and shown as the row
+// under "New group": click to switch on or off, right-click to see its log. It reports
+// through its own progress label: voice|state|epoch|text.
+const VOICE_TITLE = "Voice mode";
+const isVoiceTab = (w) => w.title === VOICE_TITLE;
+const voiceTab = () => (data.workspaces() ?? []).find(isVoiceTab);
+const VOICE_START = 'D="$HOME/.config/cmux/voice"; if [ -x "$D/ear" ]; then exec /usr/bin/python3 "$D/voice.py"; ' +
+  'else echo "Voice mode is not installed. Run ./install.sh in the cmux-setup folder, then click the row again."; fi';
+const [voicePending, setVoicePending] = signal(null); // {on, at}: clicked, cmux not caught up
+
+const voice = computed(() => {
+  const now = data.clock()?.epoch ?? 0;
+  const tab = voiceTab();
+  const [tag, state, at, ...text] = (tab?.progress?.label ?? "").split("|");
+  let v = { state: "off", text: "" };
+  // cmux reopens tabs after a restart without what ran in them, so an old report is "off".
+  if (tag === "voice" && (state === "error" || now - Number(at) < 20)) v = { state, text: text.join("|") };
+  const p = voicePending();
+  if (p && now - p.at < 12) {
+    if (p.on && v.state === "off") return { state: "starting", text: "" };
+    if (!p.on && v.state !== "off") return { state: "off", text: "" };
+  }
+  return v;
+});
+
+function toggleVoice() {
+  const on = voice().state === "off" || voice().state === "error";
+  for (const w of (data.workspaces() ?? []).filter(isVoiceTab)) {
+    cmux("workspace.close", { workspace_id: w.id, force: true });
+  }
+  setVoicePending({ on, at: data.clock()?.epoch ?? 0 });
+  if (on) cmux("workspace.create", { title: VOICE_TITLE, initial_command: VOICE_START, focus: false });
+}
+
+const VOICE_LABELS = { off: "Voice mode", starting: "Starting…", listening: "Say “hey cmux”", open: "Listening…",
+  speaking: "Speaking", asking: "Waiting for you", error: "Voice mode stopped" };
+const VOICE_COLORS = { listening: "#4CAF50", open: "#4CAF50", speaking: "#3E8ED0", asking: "#E0A030", error: "#E5484D" };
+
+function voiceRow() {
+  return VStack({ spacing: 2, alignment: "leading" }, [
+    HStack({ spacing: 6 }, [
+      Image(() => (voice().state === "off" ? "mic" : voice().state === "speaking" ? "speaker.wave.2.fill" : "mic.fill"))
+        .font(10).weight("semibold").color(() => VOICE_COLORS[voice().state] ?? "tertiary"),
+      Text(() => VOICE_LABELS[voice().state] ?? "Voice mode").font(12)
+        .color(() => (voice().state === "off" ? "tertiary" : "secondary")),
+      Spacer(),
+      Circle({ size: 6 }).fill(() => VOICE_COLORS[voice().state] ?? "clear"),
+    ]),
+    Text(() => voice().text).font(11).color("tertiary").lineLimit(2)
+      .opacity(() => (voice().text ? 1 : 0)),
+  ])
+    .paddingHorizontal(10).paddingVertical(5)
+    .cornerRadius(8).hoverBackground("#7f7f7f24")
+    .frame({ maxWidth: "infinity" })
+    .onTap(toggleVoice)
+    .contextMenu([
+      Button(() => (["off", "error"].includes(voice().state) ? "Turn On" : "Turn Off"), toggleVoice),
+      Button("Show Log", () => { const t = voiceTab(); if (t) cmux("workspace.select", { workspace_id: t.id }); }),
+    ]);
+}
+
 // --- optimistic UI -------------------------------------------------------------
 // Every user action flips local state the same frame; the cmux command runs
 // behind it and the authoritative data context (which refreshes about once a
@@ -56,7 +119,7 @@ function setOrderOverride(ids) {
 function visibleWorkspaces() {
   closeTick();
   orderTick();
-  let ws = data.workspaces() ?? [];
+  let ws = (data.workspaces() ?? []).filter((w) => !isVoiceTab(w));
   for (const id of Array.from(closedOverride)) {
     if (!ws.some((w) => w.id === id)) closedOverride.delete(id); // caught up
   }
@@ -799,7 +862,7 @@ const pendingSince = new Map();    // tab id -> ms when we last asked cmux to gr
 let inboxRequestedAt = 0;
 
 computed(() => {
-  const ws = data.workspaces();
+  const ws = data.workspaces()?.filter((w) => !isVoiceTab(w));
   const groups = data.groups();
   if (!ws || !groups) return 0;
   const sel = ws.find((w) => w.id === data.selectedId());
@@ -909,6 +972,7 @@ sidebar(() =>
     }
   ),
   newGroupFooter(),
+  voiceRow(),
   ]),
   { surface: "glass" }
 )
