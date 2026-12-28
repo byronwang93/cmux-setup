@@ -47,14 +47,18 @@ Needs cmux 0.65 or newer, run from `/Applications`; the installer warns if eithe
 | "Repeat that", "Stop", "Skip", "Help" | |
 | "Stop listening" | turns voice mode off |
 
+Or ask in your own words: "hey cmux, give me an overview of what roblox did", "what's left to do here?". Anything that isn't one of the phrases above goes to your own `claude` with the recent chat from your tabs, so it uses a little of your Claude plan (set `"model": ""` to turn that off).
+
+There's nothing to say at the end; just stop talking. It waits about 1 second after a command and 2 after a prompt.
+
 It also speaks up when Claude finishes in a tab, or needs permission (only the word "approve" approves). For 10 seconds after it speaks, you don't need "hey cmux". It turns itself off after an hour without a command.
 
-Speech is recognised and spoken on your Mac, at no cost. The microphone is on for as long as voice mode is, and the Mac is kept awake. Needs macOS 26 and Apple's command line tools. The first time, macOS asks to let cmux use the microphone, which covers anything you run in cmux. Right-click the row for a log.
+Speech is recognised and spoken on your Mac, and no audio leaves it. The microphone is on for as long as voice mode is, and the Mac is kept awake. Needs macOS 26 and Apple's command line tools. The first time, macOS asks to let cmux use the microphone, which covers anything you run in cmux. Right-click the row for a log.
 
 Optional settings go in `~/.config/cmux/voice.json`:
 
 ```json
-{ "groups": ["Personal Projects"], "new_tab_folder": "~/Desktop", "off_after_minutes": 60 }
+{ "groups": ["Personal Projects"], "new_tab_folder": "~/Desktop", "model": "sonnet", "off_after_minutes": 60 }
 ```
 
 `groups` limits which tabs it reads out and sends prompts to; leave it out for all of them.

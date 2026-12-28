@@ -131,6 +131,36 @@ class Commands(Base):
         self.hear("hey cmux tell robots hello"); self.v.heard("send it", overlap=True); self.assertEqual(self.c.calls, [])
 
 
+class OwnWords(Base):
+    def setUp(self):
+        super().setUp(); self.asked = []; self.v.ask = lambda n, q, c: self.asked.append((n, q, c))
+
+    def test_question_is_answered(self):
+        self.reply("todo", "I built the calendar."); self.v.config["groups"] = ["Personal"]; self.reply("api alerts", "SECRET")
+        self.hear("hey Max, can you tell me what this newly added calendar does")
+        n, q, c = self.asked[0]; self.assertIn("I built the calendar", c); self.assertIn('current="yes"', c); self.assertNotIn("SECRET", c)
+        self.v.answered(n, {"say": "It shows your week."}); self.assertEqual(self.v.last_said, "It shows your week.")
+
+    def test_which_go_to_claude(self):
+        for t, n in [("give me an overview of robots", 1), ("what does robots need from me next", 1), ("what did robots say", 0), ("read robots", 0),
+                     ("list my tabs", 0), ("tell me what's left to do", 1), ("tell robots what's left", 0), ("what's robots doing", 0)]:
+            self.asked.clear(); self.hear("hey cmux " + t); self.hear("cancel"); self.assertEqual(len(self.asked), n, t)
+
+    def test_command_still_needs_send(self):
+        self.hear("hey cmux could you get robots to fix the score"); self.v.answered(1, {"command": "tell robots fix the score"}); self.finish()
+        self.assertEqual(self.c.calls, []); self.hear("send"); self.assertEqual(self.c.calls, [("submit", "robots", "fix the score")])
+
+    def test_only_safe_commands_and_no_loop(self):
+        for cmd in ("compact robots", "stop listening", "/clear", "read bananas"):
+            self.hear("hey cmux do the thing"); k = len(self.asked); self.v.answered(self.v.asking, {"command": cmd}); self.finish()
+            self.assertEqual(len(self.asked), k); self.assertFalse(self.v.done)
+        self.assertEqual(self.c.calls, [])
+
+    def test_late_answer_dropped_and_chatter_ignored(self):
+        self.hear("hey cmux do the thing"); self.hear("hey cmux go to kitchen"); self.v.answered(1, {"say": "late"}); self.assertNotEqual(self.v.last_said, "late")
+        self.hear("so what are we having for dinner"); self.assertEqual(len(self.asked), 1)
+
+
 class ByItself(Base):
     def test_announces_once(self):
         self.reply("robots", "Old."); self.v.poll(first=True); self.v.poll(); self.assertEqual(self.v.last_said, "")
