@@ -568,7 +568,7 @@ class Voice:
                 return
             command = text
         self.log("  you:   " + text)
-        self.heard_text = text
+        self.heard_text = "hey cmux, " + command.strip() if after_wake(text) else text
         self.last_command = self.clock()
         self.partial("")
         if self.speaking:
@@ -895,7 +895,7 @@ class Voice:
     def show(self):
         state = "speaking" if self.speaking else "thinking" if self.asking else "asking" if self.waiting else (
             "open" if self.clock() < self.open_until else "listening")
-        return state, self.last_said if state in ("speaking", "asking") else self.heard_text
+        return state, self.last_said if state in ("speaking", "asking") else "" if state == "listening" else self.heard_text
 
 
 def session_of(item):
