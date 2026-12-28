@@ -21,6 +21,7 @@ HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.realpath(__file__))
 SESSIONS = HOME + "/.cmuxterm/claude-hook-sessions.json"
 CONFIG = HOME + "/.config/cmux/voice.json"
+LOG = HOME + "/Library/Logs/cmux-voice.log"
 DEFAULTS = {
     "groups": [],            # only read and prompt tabs in these groups; [] = all
     "new_tab_folder": "~",
@@ -59,6 +60,23 @@ NEAR = re.compile(r"^(?:(?:hey|hay) (?!siri|claude|google|alexa)(?:[ckms]\w*)(?:
 # "Hey Mark" and nothing else: someone waiting for the ding before they go on.
 BARE = re.compile(r"^(?:hey|hay) (?:%s|cma|c m a)$" % LOOSE.replace("(?:c|see|sea|si|seam) ?", "(?:(?:c|see|sea|si|seam) ?)?"))
 WAKE_LATER = re.compile(r"(?:^| )(?:hey|hay) %s(?= |$)" % CMUX)
+
+
+def strip_wake(text):
+    """What follows the wake word in something already known to start with it."""
+    got = after_wake(text)
+    if got is not None:
+        return got
+    toks = tokens(text)
+    words = [t[0] for t in toks]
+    used = 0
+    if words and words[0] in ("hey", "hay", "hi", "ok", "okay"):
+        used = 1
+        if len(words) > 1 and re.match(r"[ckms]", words[1]):
+            used = 2
+            if len(words) > 2 and re.match(r"(?:marks?|mocks?|max|mucks?|mux|much|co|c|see)$", words[2]):
+                used = 3
+    return text[toks[used][1]:] if used < len(toks) else ""
 
 
 def after_wake(text):
@@ -505,7 +523,10 @@ class Voice:
         self.asking = 0            # number of the question we're waiting on, 0 = none
         self.asks = 0
         self.fallback = None       # (lead, chunks) read out if a summary doesn't come
-        self.dinged = False        # this utterance already got its "I'm listening" sound
+        # The ding is a promise: whatever follows it gets an answer, never silence.
+        self.dinged = False        # this utterance got its ding
+        self.invited = False       # "hey cmux" was said on its own; the next words are for us
+        self.speaking_since = 0
         self.quiet = False         # no wake word: don't complain about what we can't match
 
     # speaking
@@ -513,6 +534,7 @@ class Voice:
     def say(self, text, listen=FOLLOW_UP):
         self.n += 1
         self.speaking.add(str(self.n))
+        self.speaking_since = self.clock()
         self.last_said = text
         self.listen_for = listen
         self.log("  voice: " + text)
@@ -593,34 +615,29 @@ class Voice:
         self.ear.send(cmd="sound", name="Glass")
 
     def heard(self, text, overlap=False):
-        command = after_wake(text)
-        if command is not None and not self.dinged:
+        if after_wake(text) is not None and not self.dinged:
             self.ding()
-        self.dinged = False
-        if overlap:
-            # Something said over our own voice: could be our own voice, coming back
-            # through the speakers. Only "hey cmux" counts.
-            if command is None:
-                return
-            if parse(command)[0] == "unknown" and not self.waiting:
-                return
-        elif command is None:
-            if self.clock() > self.open_until:
-                return
-            command = text
+        named, self.dinged = self.dinged, False
+        woke = named or self.invited
+        command = strip_wake(text) if named else text
+        if overlap and not woke:
+            return  # could be our own voice, coming back through the speakers
+        if not woke and self.clock() > self.open_until:
+            return
         self.log("  you:   " + text)
-        self.heard_text = "hey cmux, " + command.strip() if after_wake(text) else text
+        self.heard_text = "hey cmux, " + command.strip() if named and command.strip() else text
         self.last_command = self.clock()
+        self.invited = False
         self.partial("")
         if self.speaking:
             self.hush()
-        if norm(command) and (after_wake(text) is not None or self.waiting or parse(command)[0] != "unknown"):
+        if norm(command) and (woke or self.waiting or parse(command)[0] != "unknown"):
             self.ear.send(cmd="sound", name="Bottle")  # got it, no longer listening
         try:
-            self.act(command, woke=after_wake(text) is not None, overlap=overlap)
+            self.act(command, woke=woke, overlap=overlap)
         except CmuxError as e:
             self.log("  cmux: %s" % e)
-            self.say("cmux couldn't do that.".replace("cmux", "See-mux"))
+            self.say("See-mux couldn't do that.")
 
     def act(self, text, woke, overlap):
         n = norm(text)
@@ -743,7 +760,8 @@ class Voice:
     # commands
 
     def do_wake(self, _):
-        self.open_until = self.clock() + FOLLOW_UP  # the ding has already answered
+        self.invited = True  # the ding has already answered
+        self.open_until = self.clock() + FOLLOW_UP
 
     def do_off(self, _):
         self.say("Voice mode off.")
@@ -947,6 +965,12 @@ class Voice:
 
     def tick(self):
         now = self.clock()
+        if self.invited and now > self.open_until:
+            self.invited = False
+            self.say("I didn't catch anything.", 0)
+        if self.speaking and now - self.speaking_since > 90:
+            self.log("  (speech got stuck, carrying on)")
+            self.speaking.clear()
         if self.waiting and not self.speaking and now > self.open_until:
             kind = self.waiting[0]
             self.waiting = None
@@ -1008,7 +1032,17 @@ def main():
                 events.put({"event": "answer", "number": number, "answer": {}, "error": str(x)[:300]})
         threading.Thread(target=work, daemon=True).start()
 
-    v = Voice(cmux, ear, config, ask=ask, log=lambda s: print(time.strftime("%H:%M:%S") + s, flush=True))
+    # The tab closes with voice mode, so the last run is kept here too (and nowhere else).
+    try:
+        kept = open(LOG, "w", opener=lambda path, flags: os.open(path, flags, 0o600))
+    except OSError:
+        kept = open(os.devnull, "w")
+
+    def log(line):
+        for f in (sys.stdout, kept):
+            print(time.strftime("%H:%M:%S") + line, file=f, flush=True)
+
+    v = Voice(cmux, ear, config, ask=ask, log=log)
     shown, shown_at, polled = None, 0, 0
     ready, end_by = False, None
     cmux.status("starting", "")

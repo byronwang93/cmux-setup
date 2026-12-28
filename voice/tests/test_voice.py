@@ -145,8 +145,25 @@ class Sounds(Base):
         self.v.partial("hey Mark"); self.v.heard("hey Mark"); self.assertEqual(self.names(), ["Glass"]); self.assertEqual(self.v.n, 0)
         self.v.heard("go to kitchen"); self.assertEqual(self.c.calls, [("select", "kitchen")])
 
+    def test_a_ding_always_gets_an_answer(self):
+        q = "which of my projects are waiting on me"
+        for steps in ([("hey cmux " + q, False)], [("hey Mark " + q, False)], [("Hey Max, " + q, False)], [("hey C Mark " + q, False)],
+                      [("hey cmux", False), (q, False)], [("hey Mark", False), (q, False)], [("hey cmux " + q, True)], [("hey Mark", True), (q, True)]):
+            self.setUp(); asked = []; self.v.ask = lambda n, q, c, system=None: asked.append(q); self.now += 100
+            for text, overlap in steps:
+                for i in range(1, len(text.split()) + 1): self.v.partial(" ".join(text.split()[:i]))
+                self.v.heard(text, overlap)
+            self.assertEqual([v.norm(a) for a in asked], [q], steps); self.assertEqual(self.names(), ["Glass", "Bottle"], steps)
+
+    def test_ding_then_nothing(self):
+        self.v.heard("hey cmux"); self.now += 11; self.v.tick(); self.assertIn("didn't catch", self.v.last_said)
+        n = self.v.n; self.finish(); self.now += 11; self.v.tick(); self.assertEqual(self.v.n, n)
+
+    def test_claude_failure_is_said(self):
+        self.v.ask = lambda *a, **k: None; self.v.heard("hey Mark what is going on with everything"); self.v.answered(1, {}, "offline"); self.assertIn("Sorry", self.v.last_said)
+
     def test_chatter_is_silent(self):
-        self.v.partial("what's for dinner"); self.v.heard("what's for dinner"); self.v.heard("hey Mark, how are you"); self.assertEqual(self.names(), [])
+        self.v.partial("what's for dinner"); self.v.heard("what's for dinner"); self.assertEqual(self.names(), []); self.assertEqual(self.v.n, 0)
 
     def test_wake_interrupts_speech(self):
         self.v.say("a long thing"); self.v.partial("hey cmux"); self.assertIn({"cmd": "hush"}, self.e.sent)

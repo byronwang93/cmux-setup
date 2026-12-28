@@ -57,7 +57,7 @@ There's nothing to say at the end; just stop talking. It waits about 1 second af
 
 It also speaks up when Claude finishes in a tab, or needs permission (only the word "approve" approves). For 10 seconds after it speaks, you don't need "hey cmux". It turns itself off after an hour without a command.
 
-Speech is recognised and spoken on your Mac, and no audio leaves it. The microphone is on for as long as voice mode is, and the Mac is kept awake. Needs macOS 26 and Apple's command line tools. The first time, macOS asks to let cmux use the microphone, which covers anything you run in cmux. Right-click the row for a log.
+Speech is recognised and spoken on your Mac, and no audio leaves it. The microphone is on for as long as voice mode is, and the Mac is kept awake. Needs macOS 26 and Apple's command line tools. The first time, macOS asks to let cmux use the microphone, which covers anything you run in cmux. Right-click the row for a log; the last run's is also kept in `~/Library/Logs/cmux-voice.log`.
 
 Optional settings go in `~/.config/cmux/voice.json`:
 
