@@ -60,7 +60,34 @@ let mute = args.contains("--mute")
 
 // MARK: listening
 
+// Knows from the sound alone whether someone is talking. The recogniser can't say: it
+// delivers words in bursts, up to a couple of seconds late.
+final class Meter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var floor: Float = 0.002
+  private var fed = 0.0             // seconds of audio passed on so far
+  private var lastVoice = -1.0      // when, in that audio, there was last a voice
+  private var voices = 0            // counts bursts of voice, to notice new ones
+  func add(_ b: AVAudioPCMBuffer) {
+    var sum: Float = 0
+    let n = Int(b.frameLength)
+    if let f = b.floatChannelData?[0] { for i in 0..<n { sum += f[i] * f[i] } }
+    else if let f = b.int16ChannelData?[0] { for i in 0..<n { let x = Float(f[i]) / 32768; sum += x * x } }
+    let rms = (sum / Float(max(n, 1))).squareRoot()
+    lock.lock(); defer { lock.unlock() }
+    fed += Double(n) / b.format.sampleRate
+    if rms > max(floor * 3, 0.004) { lastVoice = fed; voices += 1 }
+    // Follows the room: down at once, up slowly (a steady fan stops counting as a voice).
+    floor = rms < floor ? max(rms, 0.0005) : min(floor * 1.01, 0.05)
+  }
+  var now: (fed: Double, silence: Double, voices: Int) {
+    lock.lock(); defer { lock.unlock() }
+    return (fed, lastVoice < 0 ? .infinity : fed - lastVoice, voices)
+  }
+}
+
 @MainActor final class Ear {
+  let meter = Meter()
   let mouth: Mouth
   let analyzer: SpeechAnalyzer
   var transcriber: DictationTranscriber
@@ -68,12 +95,12 @@ let mute = args.contains("--mute")
   var feed: AsyncStream<AnalyzerInput>.Continuation?
   var pause = 1.2
   // The utterance being heard: settled pieces plus the still-changing tail.
-  var settled = ""
+  var settled: [(start: Double, text: String)] = []
   var tail = ""
+  var settledTo = 0.0
   var lastChange = Date()
-  var overlapped = false          // any of it was heard while we were talking
-  var cutoff = CMTime.zero        // audio up to here already went out as an utterance
-  var latest = CMTime.zero
+  var overlapped = false          // someone (maybe us, through the speakers) spoke while we did
+  var shown = ""
 
   init(mouth: Mouth, model: SFSpeechLanguageModel.Configuration?) {
     self.mouth = mouth
@@ -109,42 +136,72 @@ let mute = args.contains("--mute")
   func readResults() async {
     do {
       for try await r in transcriber.results {
-        let end = r.range.end
-        if r.range.start < cutoff { continue }  // the settled copy of an utterance already sent
         var text = String(r.text.characters)
         // The wake word is often the second guess: "hey Mark" with "hey cmux" behind it.
         if settled.isEmpty, !text.lowercased().contains("cmux"),
           let better = r.alternatives.prefix(5).map({ String($0.characters) })
             .first(where: { $0.lowercased().trimmingCharacters(in: .whitespaces).hasPrefix("hey cmux") }) { text = better }
-        latest = max(latest, end)
-        let before = settled + tail
-        if r.isFinal { settled += text; tail = "" } else { tail = text }
-        let now = settled + tail
-        if now != before {
-          lastChange = Date()
-          if mouth.audible { overlapped = true }
-          emit(["event": "partial", "text": now, "overlap": overlapped])
-        }
+        if r.isFinal {
+          settled.append((r.range.start.seconds, text)); tail = ""
+          settledTo = max(settledTo, r.range.end.seconds)
+        } else { tail = text }
+        show()
       }
     } catch { fail("listening stopped: \(error.localizedDescription)") }
   }
 
+  var text: String {
+    (settled.map(\.text) + [tail]).joined(separator: " ")
+      .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+  }
+
+  func show() {
+    let now = text
+    guard now != shown else { return }
+    shown = now; lastChange = Date()
+    if !now.isEmpty { emit(["event": "partial", "text": now, "overlap": overlapped]) }
+  }
+
+  // On a short pause, have the recogniser finish what it's holding, so the words are known
+  // (and the wake word gets its ding) while we wait to see whether more is coming. When the
+  // pause is long enough, everything heard goes out as one utterance.
   func watchForSilence() async {
+    var flushedAt = -1
+    var voicesSeen = 0
     while true {
-      try? await Task.sleep(for: .milliseconds(100))
-      let text = (settled + tail).trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !text.isEmpty, Date().timeIntervalSince(lastChange) > pause else { continue }
-      emit(["event": "heard", "text": text, "overlap": overlapped])
-      settled = ""; tail = ""; overlapped = false; cutoff = latest
-      try? await analyzer.finalize(through: latest)
+      try? await Task.sleep(for: .milliseconds(50))
+      let m = meter.now
+      if m.voices != voicesSeen { voicesSeen = m.voices; if mouth.audible { overlapped = true } }
+      if m.silence > 0.45, m.voices != flushedAt, m.voices > 0 {
+        flushedAt = m.voices
+        await settle(through: m.fed)
+      }
+      let quiet = meter.now.silence
+      // The second case: steady noise that sounds like a voice but adds no words.
+      let over = quiet > pause || Date().timeIntervalSince(lastChange) > pause + 2.5
+      guard over, !text.isEmpty else {
+        if quiet > 3, text.isEmpty { overlapped = false }
+        continue
+      }
+      if !tail.isEmpty { await settle(through: meter.now.fed) }
+      let said = text
+      settled = []; tail = ""; shown = ""
+      if said.contains(where: { $0.isLetter || $0.isNumber }) { emit(["event": "heard", "text": said, "overlap": overlapped]) }
+      overlapped = false
     }
+  }
+
+  func settle(through t: Double) async {
+    try? await analyzer.finalize(through: CMTime(seconds: t, preferredTimescale: 16000))
+    // The results come separately, just after.
+    for _ in 0..<12 where settledTo < t - 0.6 || !tail.isEmpty { try? await Task.sleep(for: .milliseconds(25)) }
   }
 
   func listen(_ format: AVAudioFormat) throws {
     let input = engine.inputNode
     let from = input.outputFormat(forBus: 0)
     guard from.sampleRate > 0, let conv = AVAudioConverter(from: from, to: format) else { fail("no microphone found") }
-    let cont = feed!
+    let cont = feed!, meter = meter
     input.removeTap(onBus: 0)
     input.installTap(onBus: 0, bufferSize: 4096, format: from) { buf, _ in
       let cap = AVAudioFrameCount(Double(buf.frameLength) * format.sampleRate / from.sampleRate) + 32
@@ -154,7 +211,7 @@ let mute = args.contains("--mute")
         if used { status.pointee = .noDataNow; return nil }
         used = true; status.pointee = .haveData; return buf
       }
-      if out.frameLength > 0 { cont.yield(AnalyzerInput(buffer: out)) }
+      if out.frameLength > 0 { meter.add(out); cont.yield(AnalyzerInput(buffer: out)) }
     }
     engine.prepare(); try engine.start()
   }
@@ -178,12 +235,12 @@ let mute = args.contains("--mute")
     while f.framePosition < f.length {
       let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: chunk)!
       try f.read(into: b, frameCount: chunk)
-      feed?.yield(AnalyzerInput(buffer: b))
+      meter.add(b); feed?.yield(AnalyzerInput(buffer: b))
       try await Task.sleep(for: .milliseconds(100))
     }
     for _ in 0..<30 {
       let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: chunk)!; b.frameLength = chunk
-      feed?.yield(AnalyzerInput(buffer: b)); try await Task.sleep(for: .milliseconds(100))
+      meter.add(b); feed?.yield(AnalyzerInput(buffer: b)); try await Task.sleep(for: .milliseconds(100))
     }
     emit(["event": "end"]); exit(0)
   }

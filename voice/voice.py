@@ -46,12 +46,13 @@ def norm(text):
 
 
 # What the recogniser writes for "hey cmux". The loose spellings are ordinary words
-# ("see Mark"), so they only count right after a "hey"-like word, at the start.
+# ("see Mark"), so they only count right after a "hey"-like word, at the start. Plain
+# "hey Mark" is in there because it's the commonest mishearing of all.
 CMUX = r"(?:cmux|c mux|see mux|sea mux|cmucks|cmax|cmox|seamux|seemux)"
 LOOSE = r"(?:(?:c|see|sea|si|seam) ?(?:marks?|mucks?|max|mocks?|mox|mugs?|much|mix|mark's))"
 WAKE = re.compile(
     r"^(?:(?:um|uh|okay|ok|so|yeah) )?(?:"
-    r"(?:hey|hay|hi|he|a|okay|ok) (?:%s|%s)|(?:kc|jc|casey|k c|j c) (?:marks?|mox|mux|max|mucks?)|%s)(?= |$)"
+    r"(?:hey|hay|hi|he|a|okay|ok) (?:%s|%s)|(?:hey|hay|he) (?:marks?|max|mux|mucks?|mox|cma|c|see)|(?:kc|jc|casey|k c|j c) (?:marks?|mox|mux|max|mucks?)|%s)(?= |$)"
     % (CMUX, LOOSE, CMUX))
 # Further off still ("hey Mark", "hey CMA", "hey C Max"): only believed when a command
 # follows. Names of other assistants never count.
